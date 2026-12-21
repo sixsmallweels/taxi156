@@ -24,11 +24,8 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 DB_PATH = "taxi.db"
 
-TARIFFS = {
-    "economy":  {"title": "Эконом",  "emoji": "🚕", "base": 3.0, "per_km": 0.7},
-    "comfort":  {"title": "Комфорт", "emoji": "🚘", "base": 5.0, "per_km": 1.0},
-    "business": {"title": "Бизнес",  "emoji": "🚖", "base": 8.0, "per_km": 1.5},
-}
+BASE_FARE = 3.0
+PER_KM = 0.7
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN не задан")
@@ -57,6 +54,19 @@ def fmt_dur(sec):
     sec = int(sec)
     h, m = divmod(sec // 60, 60)
     return f"{h}ч {m}м" if h else f"{m}м"
+
+def period_bounds(dt=None):
+    dt = dt or datetime.utcnow()
+    if dt.hour < 12:
+        start = dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        end = start + timedelta(hours=12)
+    else:
+        start = dt.replace(hour=12, minute=0, second=0, microsecond=0)
+        end = start + timedelta(hours=12)
+    return start, end
+
+def period_key(start):
+    return start.strftime("%Y-%m-%d_%H%M")
 
 # ---------- БАЗА ----------
 async def init_db():
@@ -98,7 +108,6 @@ async def init_db():
                 from_addr TEXT, from_lat REAL, from_lon REAL,
                 to_addr TEXT, to_lat REAL, to_lon REAL,
                 distance_km REAL, price REAL,
-                tariff TEXT DEFAULT 'economy',
                 payment TEXT DEFAULT 'cash',
                 comment TEXT DEFAULT '',
                 scheduled_at TEXT,
@@ -116,7 +125,6 @@ async def init_db():
             )
         """)
         for ddl in [
-            "ALTER TABLE orders ADD COLUMN tariff TEXT DEFAULT 'economy'",
             "ALTER TABLE orders ADD COLUMN payment TEXT DEFAULT 'cash'",
             "ALTER TABLE orders ADD COLUMN comment TEXT DEFAULT ''",
             "ALTER TABLE orders ADD COLUMN scheduled_at TEXT",
@@ -140,6 +148,22 @@ async def init_db():
                 orders_done INTEGER DEFAULT 0,
                 earned REAL DEFAULT 0,
                 online INTEGER DEFAULT 1
+            )
+        """)
+
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS reports (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                period_key TEXT UNIQUE,
+                period_start TEXT,
+                period_end TEXT,
+                total_orders INTEGER DEFAULT 0,
+                done_orders INTEGER DEFAULT 0,
+                canceled_orders INTEGER DEFAULT 0,
+                revenue REAL DEFAULT 0,
+                avg_check REAL DEFAULT 0,
+                drivers_json TEXT DEFAULT '[]',
+                created_at TEXT
             )
         """)
         await db.commit()
@@ -263,14 +287,13 @@ async def create_order(data):
         cur = await db.execute("""
             INSERT INTO orders
             (passenger_id, from_addr, from_lat, from_lon, to_addr, to_lat, to_lon,
-             distance_km, price, tariff, payment, comment, scheduled_at, status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?)
+             distance_km, price, payment, comment, scheduled_at, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?)
         """, (
             data["passenger_id"],
             data["from_addr"], data["from_lat"], data["from_lon"],
             data["to_addr"], data["to_lat"], data["to_lon"],
             data["distance_km"], data["price"],
-            data.get("tariff", "economy"),
             data.get("payment", "cash"),
             data.get("comment", ""),
             data.get("scheduled_at"),
@@ -293,8 +316,7 @@ async def accept_order(order_id, driver_id):
             return False
         await db.execute(
             "UPDATE orders SET driver_id = ?, status = 'accepted', accepted_at = ? "
-            "WHERE id = ?",
-            (driver_id, now_iso(), order_id))
+            "WHERE id = ?", (driver_id, now_iso(), order_id))
         await db.commit()
         return True
 
@@ -351,7 +373,7 @@ async def active_passenger_order(uid):
             "ORDER BY id DESC LIMIT 1", (uid,))
         return await cur.fetchone()
 
-# ---------- ГЕО (БЕЗ ПРИВЯЗКИ К ГОРОДУ) ----------
+# ---------- ГЕО ----------
 async def geocode_text(addr):
     def _sync():
         try:
@@ -372,10 +394,9 @@ async def reverse_geocode(lat, lon):
             return f"{lat:.5f}, {lon:.5f}"
     return await asyncio.to_thread(_sync)
 
-def calc_price(tariff, a, b):
-    t = TARIFFS.get(tariff, TARIFFS["economy"])
+def calc_price(a, b):
     dist = round(geodesic(a, b).kilometers, 2)
-    return dist, round(t["base"] + t["per_km"] * dist, 2)
+    return dist, round(BASE_FARE + PER_KM * dist, 2)
 
 # ---------- КНОПКИ ----------
 role_kb = ReplyKeyboardMarkup(
@@ -398,18 +419,13 @@ admin_kb = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="📈 Сводка"), KeyboardButton(text="🚗 Водители")],
         [KeyboardButton(text="📅 Смены"), KeyboardButton(text="👥 Пассажиры")],
+        [KeyboardButton(text="🧾 Отчёт 12ч"), KeyboardButton(text="🗂 Архив")],
         [KeyboardButton(text="📋 Последние заказы"), KeyboardButton(text="📝 Заявки")],
     ], resize_keyboard=True)
 
 location_kb = ReplyKeyboardMarkup(
     keyboard=[[KeyboardButton(text="📍 Отправить геопозицию", request_location=True)]],
     resize_keyboard=True)
-
-tariff_kb = InlineKeyboardMarkup(inline_keyboard=[
-    [InlineKeyboardButton(text="🚕 Эконом", callback_data="tariff:economy")],
-    [InlineKeyboardButton(text="🚘 Комфорт", callback_data="tariff:comfort")],
-    [InlineKeyboardButton(text="🚖 Бизнес", callback_data="tariff:business")],
-])
 
 when_kb = InlineKeyboardMarkup(inline_keyboard=[
     [InlineKeyboardButton(text="⏱ Сейчас", callback_data="when:now")],
@@ -468,11 +484,18 @@ def approve_kb(uid):
          InlineKeyboardButton(text="❌ Отклонить", callback_data=f"decline:{uid}")],
     ])
 
+def archive_nav_kb(rows, page):
+    buttons = []
+    if page > 0:
+        buttons.append(InlineKeyboardButton(text="⬅️ Назад", callback_data=f"arch:{page-1}"))
+    if page < len(rows) - 1:
+        buttons.append(InlineKeyboardButton(text="Вперёд ➡️", callback_data=f"arch:{page+1}"))
+    return InlineKeyboardMarkup(inline_keyboard=[buttons]) if buttons else None
+
 # ---------- СОСТОЯНИЯ ----------
 class OrderFlow(StatesGroup):
     from_addr = State()
     to_addr = State()
-    tariff = State()
     when = State()
     payment = State()
     comment = State()
@@ -576,7 +599,7 @@ async def profile(message: Message):
         f"Рейтинг: ⭐ {u['rating']:.2f} ({u['rating_count']} оценок)\n"
         f"Авто: {u['car'] or '-'}")
 
-# ---------- ПАССАЖИР: ЗАКАЗ ----------
+# ---------- ПАССАЖИР ----------
 @dp.message(F.text == "🚕 Заказать такси")
 async def start_order(message: Message, state: FSMContext):
     u = await get_user(message.from_user.id)
@@ -607,7 +630,7 @@ async def from_geo(message: Message, state: FSMContext):
     await state.set_state(OrderFlow.to_addr)
     await message.answer(
         f"📍 Откуда: {addr}\n\n"
-        f"Куда едем? Напиши адрес (город, улица, дом) или отправь геопозицию.",
+        f"Куда едем? Напиши адрес или отправь геопозицию.",
         reply_markup=location_kb)
 
 @dp.message(OrderFlow.from_addr)
@@ -632,8 +655,8 @@ async def to_geo(message: Message, state: FSMContext):
     lat, lon = message.location.latitude, message.location.longitude
     addr = await reverse_geocode(lat, lon)
     await state.update_data(to_addr=addr, to_lat=lat, to_lon=lon)
-    await state.set_state(OrderFlow.tariff)
-    await message.answer("🚗 Выбери класс:", reply_markup=tariff_kb)
+    await state.set_state(OrderFlow.when)
+    await message.answer("⏱ Когда подать машину?", reply_markup=when_kb)
 
 @dp.message(OrderFlow.to_addr)
 async def to_text(message: Message, state: FSMContext):
@@ -646,15 +669,8 @@ async def to_text(message: Message, state: FSMContext):
         return
     lat, lon, full = g
     await state.update_data(to_addr=full, to_lat=lat, to_lon=lon)
-    await state.set_state(OrderFlow.tariff)
-    await message.answer("🚗 Выбери класс:", reply_markup=tariff_kb)
-
-@dp.callback_query(F.data.startswith("tariff:"), OrderFlow.tariff)
-async def choose_tariff(cb, state: FSMContext):
-    await state.update_data(tariff=cb.data.split(":")[1])
     await state.set_state(OrderFlow.when)
-    await cb.message.edit_text("⏱ Когда подать машину?", reply_markup=when_kb)
-    await cb.answer()
+    await message.answer("⏱ Когда подать машину?", reply_markup=when_kb)
 
 @dp.callback_query(F.data.startswith("when:"), OrderFlow.when)
 async def choose_when(cb, state: FSMContext):
@@ -674,8 +690,7 @@ async def choose_pay(cb, state: FSMContext):
 async def got_comment(message: Message, state: FSMContext):
     comment = "" if message.text.strip() == "-" else message.text.strip()
     data = await state.get_data()
-    tariff = data.get("tariff", "economy")
-    dist, price = calc_price(tariff, (data["from_lat"], data["from_lon"]),
+    dist, price = calc_price((data["from_lat"], data["from_lon"]),
                              (data["to_lat"], data["to_lon"]))
     scheduled = None
     if data.get("when") not in (None, "now"):
@@ -688,7 +703,6 @@ async def got_comment(message: Message, state: FSMContext):
         f"🧾 Проверь заказ:\n\n"
         f"📍 Откуда: {data['from_addr']}\n"
         f"📍 Куда: {data['to_addr']}\n"
-        f"{TARIFFS[tariff]['emoji']} Класс: {TARIFFS[tariff]['title']}\n"
         f"⏱ Когда: {when_txt}\n"
         f"💳 Оплата: {'Наличные' if data.get('payment') == 'cash' else 'Карта'}\n"
         f"📏 Расстояние: {dist} км\n"
@@ -713,7 +727,6 @@ async def confirm_order(cb, state: FSMContext):
         "to_addr": data["to_addr"],
         "to_lat": data["to_lat"], "to_lon": data["to_lon"],
         "distance_km": data["distance_km"], "price": data["price"],
-        "tariff": data.get("tariff", "economy"),
         "payment": data.get("payment", "cash"),
         "comment": data.get("comment", ""),
         "scheduled_at": data.get("scheduled_at"),
@@ -732,8 +745,6 @@ async def confirm_order(cb, state: FSMContext):
                 f"🚕 Новый заказ #{order_id}\n"
                 f"📍 Откуда: {data['from_addr']}\n"
                 f"📍 Куда: {data['to_addr']}\n"
-                f"{TARIFFS[data.get('tariff', 'economy')]['emoji']} Класс: "
-                f"{TARIFFS[data.get('tariff', 'economy')]['title']}\n"
                 f"💳 Оплата: {'Наличные' if data.get('payment') == 'cash' else 'Карта'}\n"
                 f"📏 Расстояние: {data['distance_km']} км\n"
                 f"💰 Цена: {data['price']} BYN\n"
@@ -909,11 +920,184 @@ async def my_orders(message: Message):
         return
     lines = []
     for o in rows:
-        t = TARIFFS.get(o["tariff"], {}).get("title", "-")
         lines.append(
             f"#{o['id']} [{o['status']}] {o['from_addr']} → {o['to_addr']} | "
-            f"{o['price']} BYN | {t}")
+            f"{o['price']} BYN")
     await message.answer("\n".join(lines))
+
+# ---------- ОТЧЁТЫ ЗА 12 ЧАСОВ ----------
+async def build_period_report(start: datetime, end: datetime):
+    s_iso = start.isoformat()
+    e_iso = end.isoformat()
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        total = (await (await db.execute(
+            "SELECT COUNT(*) FROM orders WHERE created_at >= ? AND created_at < ?",
+            (s_iso, e_iso))).fetchone())[0]
+        done = (await (await db.execute(
+            "SELECT COUNT(*) FROM orders WHERE status='done' AND created_at >= ? AND created_at < ?",
+            (s_iso, e_iso))).fetchone())[0]
+        canceled = (await (await db.execute(
+            "SELECT COUNT(*) FROM orders WHERE status='canceled' AND created_at >= ? AND created_at < ?",
+            (s_iso, e_iso))).fetchone())[0]
+        revenue = (await (await db.execute(
+            "SELECT COALESCE(SUM(price),0) FROM orders WHERE status='done' AND created_at >= ? AND created_at < ?",
+            (s_iso, e_iso))).fetchone())[0]
+        avg = (await (await db.execute(
+            "SELECT COALESCE(AVG(price),0) FROM orders WHERE status='done' AND created_at >= ? AND created_at < ?",
+            (s_iso, e_iso))).fetchone())[0]
+
+        cur = await db.execute("""
+            SELECT u.id, u.name,
+                   COUNT(o.id) AS cnt,
+                   SUM(CASE WHEN o.status='done' THEN 1 ELSE 0 END) AS done_cnt,
+                   SUM(CASE WHEN o.status='canceled' THEN 1 ELSE 0 END) AS cancel_cnt,
+                   COALESCE(SUM(CASE WHEN o.status='done' THEN o.price ELSE 0 END),0) AS earned
+            FROM users u
+            LEFT JOIN orders o ON o.driver_id = u.id
+                 AND o.created_at >= ? AND o.created_at < ?
+            WHERE u.role='driver'
+            GROUP BY u.id
+            HAVING cnt > 0
+            ORDER BY earned DESC
+        """, (s_iso, e_iso))
+        drivers = await cur.fetchall()
+
+    lines = [
+        f"🧾 Отчёт за 12 часов",
+        f"📅 {start.strftime('%d.%m %H:%M')} → {end.strftime('%d.%m %H:%M')}",
+        "",
+        f"🚕 Заказов всего: {total}",
+        f"🏁 Завершено: {done}",
+        f"❌ Отменено: {canceled}",
+        f"💰 Выручка: {revenue:.2f} BYN",
+        f"🧾 Средний чек: {avg:.2f} BYN",
+        "",
+        "🚗 По водителям:",
+    ]
+    if not drivers:
+        lines.append("   заказов не было")
+    else:
+        for r in drivers:
+            lines.append(
+                f"   • {r['name']} (id {r['id']}): принял {r['cnt']}, "
+                f"завершил {r['done_cnt'] or 0}, отмен {r['cancel_cnt'] or 0}, "
+                f"заработал {r['earned']:.2f} BYN")
+    return "\n".join(lines), {
+        "total_orders": total,
+        "done_orders": done,
+        "canceled_orders": canceled,
+        "revenue": revenue,
+        "avg_check": avg,
+        "drivers": [dict(r) for r in drivers],
+    }
+
+async def save_report(start: datetime, end: datetime):
+    text, data = await build_period_report(start, end)
+    key = period_key(start)
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT id FROM reports WHERE period_key = ?", (key,))
+        if await cur.fetchone():
+            return
+        import json
+        await db.execute("""
+            INSERT INTO reports (period_key, period_start, period_end,
+                total_orders, done_orders, canceled_orders, revenue, avg_check,
+                drivers_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (key, start.isoformat(), end.isoformat(),
+              data["total_orders"], data["done_orders"], data["canceled_orders"],
+              data["revenue"], data["avg_check"],
+              json.dumps(data["drivers"], ensure_ascii=False),
+              now_iso()))
+        await db.commit()
+
+async def get_reports_list():
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM reports ORDER BY id DESC")
+        return await cur.fetchall()
+
+async def format_saved_report(r):
+    import json
+    drivers = json.loads(r["drivers_json"] or "[]")
+    start = fmt_dt(r["period_start"])
+    end = fmt_dt(r["period_end"])
+    lines = [
+        f"🗂 Архивный отчёт",
+        f"📅 {start} → {end}",
+        "",
+        f"🚕 Заказов всего: {r['total_orders']}",
+        f"🏁 Завершено: {r['done_orders']}",
+        f"❌ Отменено: {r['canceled_orders']}",
+        f"💰 Выручка: {r['revenue']:.2f} BYN",
+        f"🧾 Средний чек: {r['avg_check']:.2f} BYN",
+        "",
+        "🚗 По водителям:",
+    ]
+    if not drivers:
+        lines.append("   заказов не было")
+    else:
+        for d in drivers:
+            lines.append(
+                f"   • {d.get('name')} (id {d.get('id')}): "
+                f"принял {d.get('cnt')}, завершил {d.get('done_cnt') or 0}, "
+                f"отмен {d.get('cancel_cnt') or 0}, заработал {d.get('earned', 0):.2f} BYN")
+    return "\n".join(lines)
+
+@dp.message(F.text == "🧾 Отчёт 12ч")
+async def report_current_btn(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    start, end = period_bounds()
+    text, _ = await build_period_report(start, end)
+    await message.answer(text)
+
+@dp.message(F.text == "🗂 Архив")
+async def archive_btn(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    rows = await get_reports_list()
+    if not rows:
+        await message.answer("Архив пуст. Отчёты появятся после закрытия первого 12-часового периода.")
+        return
+    await send_archive_page(message, rows, 0)
+
+async def send_archive_page(target, rows, page):
+    r = rows[page]
+    text = await format_saved_report(r)
+    kb = archive_nav_kb(rows, page)
+    if hasattr(target, "answer"):
+        await target.answer(text, reply_markup=kb)
+    else:
+        await target.message.edit_text(text, reply_markup=kb)
+        await target.answer()
+
+@dp.callback_query(F.data.startswith("arch:"))
+async def archive_page_cb(cb):
+    if not is_admin(cb.from_user.id):
+        await cb.answer()
+        return
+    page = int(cb.data.split(":")[1])
+    rows = await get_reports_list()
+    if not rows or page < 0 or page >= len(rows):
+        await cb.answer()
+        return
+    await send_archive_page(cb, rows, page)
+
+# фоновая задача: закрывает прошлый период при наступлении границы
+async def report_loop():
+    while True:
+        try:
+            now = datetime.utcnow()
+            start, end = period_bounds(now)
+            # сохраняем предыдущий период, если он ещё не сохранён
+            prev_start = start - timedelta(hours=12)
+            prev_end = start
+            await save_report(prev_start, prev_end)
+        except Exception as e:
+            print("report_loop error:", e)
+        await asyncio.sleep(300)
 
 # ---------- АДМИНКА ----------
 async def build_summary():
@@ -932,7 +1116,7 @@ async def build_summary():
         revenue = (await (await db.execute("SELECT COALESCE(SUM(price),0) FROM orders WHERE status='done'")).fetchone())[0]
         avg = (await (await db.execute("SELECT COALESCE(AVG(price),0) FROM orders WHERE status='done'")).fetchone())[0]
     return (
-        f"📈 Сводка\n"
+        f"📈 Сводка (всё время)\n"
         f"👥 Пользователей: {total_users}\n"
         f"🧍 Пассажиров: {passengers}\n"
         f"🚗 Водителей: {drivers} (✅ {approved}, ⏳ {pending}, 🟢 {online})\n\n"
@@ -1160,6 +1344,7 @@ async def main():
     print(f"WEB SERVER STARTED ON PORT {port}")
 
     await bot.delete_webhook(drop_pending_updates=True)
+    asyncio.create_task(report_loop())
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
