@@ -1,5 +1,6 @@
 import asyncio
 import os
+import json
 from datetime import datetime, timedelta
 
 import aiosqlite
@@ -83,6 +84,7 @@ async def init_db():
                 rating_count INTEGER DEFAULT 0,
                 car TEXT DEFAULT '',
                 phone TEXT DEFAULT '',
+                profile_filled INTEGER DEFAULT 0,
                 created_at TEXT
             )
         """)
@@ -94,6 +96,7 @@ async def init_db():
             "ALTER TABLE users ADD COLUMN phone TEXT DEFAULT ''",
             "ALTER TABLE users ADD COLUMN username TEXT",
             "ALTER TABLE users ADD COLUMN created_at TEXT",
+            "ALTER TABLE users ADD COLUMN profile_filled INTEGER DEFAULT 0",
         ]:
             try:
                 await db.execute(ddl)
@@ -204,9 +207,11 @@ async def set_approved(uid, approved: int):
                          (approved, uid))
         await db.commit()
 
-async def set_car(uid, car):
+async def set_profile(uid, name, phone, car=""):
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE users SET car = ? WHERE id = ?", (car, uid))
+        await db.execute(
+            "UPDATE users SET name = ?, phone = ?, car = ?, profile_filled = 1 WHERE id = ?",
+            (name, phone, car, uid))
         await db.commit()
 
 async def add_rating(uid, score: int):
@@ -271,6 +276,7 @@ async def get_current_shift(uid):
 
 async def bump_shift_order(driver_id, price):
     async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
         cur = await db.execute(
             "SELECT id FROM shifts WHERE driver_id = ? AND online = 1", (driver_id,))
         row = await cur.fetchone()
@@ -398,6 +404,9 @@ def calc_price(a, b):
     dist = round(geodesic(a, b).kilometers, 2)
     return dist, round(BASE_FARE + PER_KM * dist, 2)
 
+def map_url(lat, lon):
+    return f"https://yandex.ru/maps/?pt={lon},{lat}&z=17&l=map"
+
 # ---------- КНОПКИ ----------
 role_kb = ReplyKeyboardMarkup(
     keyboard=[[KeyboardButton(text="👤 Я пассажир"), KeyboardButton(text="🚗 Я водитель")]],
@@ -413,6 +422,7 @@ driver_kb = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="🟢 Выйти на линию"), KeyboardButton(text="🔴 Уйти с линии")],
         [KeyboardButton(text="📊 Моя смена"), KeyboardButton(text="📋 Мои поездки")],
+        [KeyboardButton(text="👤 Профиль")],
     ], resize_keyboard=True)
 
 admin_kb = ReplyKeyboardMarkup(
@@ -425,6 +435,10 @@ admin_kb = ReplyKeyboardMarkup(
 
 location_kb = ReplyKeyboardMarkup(
     keyboard=[[KeyboardButton(text="📍 Отправить геопозицию", request_location=True)]],
+    resize_keyboard=True)
+
+skip_kb = ReplyKeyboardMarkup(
+    keyboard=[[KeyboardButton(text="⏭ Пропустить")]],
     resize_keyboard=True)
 
 when_kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -467,6 +481,7 @@ def driver_stage_kb(order_id, stage):
 def cancel_kb(order_id):
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="❌ Отменить заказ", callback_data=f"cancel:{order_id}")],
+        [InlineKeyboardButton(text="🗺 Карта", callback_data=f"map:{order_id}")],
     ])
 
 def rate_kb(order_id):
@@ -501,8 +516,17 @@ class OrderFlow(StatesGroup):
     comment = State()
     confirm = State()
 
-class DriverFlow(StatesGroup):
+class DriverProfile(StatesGroup):
+    name = State()
+    phone = State()
     car = State()
+
+class PassengerProfile(StatesGroup):
+    name = State()
+    phone = State()
+
+class ReviewFlow(StatesGroup):
+    text = State()
 
 # ---------- ХЕНДЛЕРЫ ----------
 @dp.message(CommandStart())
@@ -521,31 +545,90 @@ async def change_role(message: Message):
 @dp.message(F.text == "👤 Я пассажир")
 async def choose_passenger(message: Message):
     await set_role(message.from_user.id, "passenger")
-    await message.answer("Готово.", reply_markup=passenger_kb)
+    await message.answer(
+        "Готово. Можешь заказать такси.\n"
+        "Если хочешь заполнить профиль (имя, телефон) — /profile. Это не обязательно.",
+        reply_markup=passenger_kb)
 
 @dp.message(F.text == "🚗 Я водитель")
 async def choose_driver(message: Message, state: FSMContext):
     await set_role(message.from_user.id, "driver")
-    await state.set_state(DriverFlow.car)
-    await message.answer("Напиши марку и номер авто (например: Skoda Octavia, AB1234-5).")
+    await state.set_state(DriverProfile.name)
+    await message.answer(
+        "Заполним анкету водителя.\n\n"
+        "1/3. Как тебя зовут?")
 
-@dp.message(DriverFlow.car)
-async def driver_car(message: Message, state: FSMContext):
-    await set_car(message.from_user.id, message.text.strip())
+@dp.message(DriverProfile.name)
+async def drv_name(message: Message, state: FSMContext):
+    await state.update_data(name=message.text.strip())
+    await state.set_state(DriverProfile.phone)
+    await message.answer("2/3. Телефон для связи (например, +375291234567).")
+
+@dp.message(DriverProfile.phone)
+async def drv_phone(message: Message, state: FSMContext):
+    await state.update_data(phone=message.text.strip())
+    await state.set_state(DriverProfile.car)
+    await message.answer("3/3. Марка и номер авто (например, Skoda Octavia, AB1234-5).")
+
+@dp.message(DriverProfile.car)
+async def drv_car(message: Message, state: FSMContext):
+    data = await state.get_data()
     await state.clear()
-    await message.answer("📝 Заявка отправлена админу. Жди подтверждения.")
+    await set_profile(message.from_user.id, data["name"], data["phone"], message.text.strip())
+    await message.answer("📝 Анкета отправлена админу. Жди подтверждения.")
     if ADMIN_ID:
         try:
             await bot.send_message(
                 ADMIN_ID,
-                f"📝 Новая заявка водителя:\n"
-                f"Имя: {message.from_user.first_name}\n"
-                f"ID: {message.from_user.id}\n"
+                f"📝 Заявка водителя:\n"
+                f"Имя: {data['name']}\n"
+                f"Телефон: {data['phone']}\n"
                 f"Авто: {message.text.strip()}\n"
+                f"ID: {message.from_user.id}\n"
                 f"Username: @{message.from_user.username or '-'}",
                 reply_markup=approve_kb(message.from_user.id))
         except Exception:
             pass
+
+@dp.message(Command("profile"))
+async def profile_cmd(message: Message, state: FSMContext):
+    u = await get_user(message.from_user.id)
+    if not u:
+        return
+    if u["role"] == "driver":
+        await message.answer(
+            f"👤 Анкета водителя:\n"
+            f"Имя: {u['name']}\nТелефон: {u['phone'] or '-'}\nАвто: {u['car'] or '-'}\n\n"
+            f"Чтобы изменить — /edit_profile")
+        return
+    await state.set_state(PassengerProfile.name)
+    await message.answer("Заполним профиль пассажира (по желанию).\n\n1/2. Как тебя зовут?")
+
+@dp.message(PassengerProfile.name)
+async def pas_name(message: Message, state: FSMContext):
+    await state.update_data(name=message.text.strip())
+    await state.set_state(PassengerProfile.phone)
+    await message.answer("2/2. Телефон (или напиши «-», чтобы пропустить).")
+
+@dp.message(PassengerProfile.phone)
+async def pas_phone(message: Message, state: FSMContext):
+    data = await state.get_data()
+    phone = "" if message.text.strip() == "-" else message.text.strip()
+    await state.clear()
+    await set_profile(message.from_user.id, data["name"], phone)
+    await message.answer("✅ Профиль сохранён.", reply_markup=passenger_kb)
+
+@dp.message(Command("edit_profile"))
+async def edit_profile(message: Message, state: FSMContext):
+    u = await get_user(message.from_user.id)
+    if not u:
+        return
+    if u["role"] == "driver":
+        await state.set_state(DriverProfile.name)
+        await message.answer("Заново заполним анкету.\n\n1/3. Как тебя зовут?")
+    else:
+        await state.set_state(PassengerProfile.name)
+        await message.answer("Заново заполним профиль.\n\n1/2. Как тебя зовут?")
 
 @dp.callback_query(F.data.startswith("approve:"))
 async def approve_driver(cb):
@@ -586,7 +669,8 @@ async def pending_btn(message: Message):
         return
     for r in rows:
         await message.answer(
-            f"📝 Заявка:\nИмя: {r['name']}\nID: {r['id']}\nАвто: {r['car'] or '-'}",
+            f"📝 Заявка:\nИмя: {r['name']}\nТелефон: {r['phone'] or '-'}\n"
+            f"Авто: {r['car'] or '-'}\nID: {r['id']}",
             reply_markup=approve_kb(r["id"]))
 
 @dp.message(F.text == "👤 Профиль")
@@ -595,9 +679,12 @@ async def profile(message: Message):
     await message.answer(
         f"👤 Профиль\n"
         f"ID: {u['id']}\nИмя: {u['name']}\nРоль: {u['role']}\n"
+        f"Телефон: {u['phone'] or '-'}\n"
         f"Подтверждён: {'✅ да' if u['approved'] else '❌ нет'}\n"
         f"Рейтинг: ⭐ {u['rating']:.2f} ({u['rating_count']} оценок)\n"
-        f"Авто: {u['car'] or '-'}")
+        f"Авто: {u['car'] or '-'}\n"
+        f"Анкета: {'заполнена' if u['profile_filled'] else 'не заполнена'}\n"
+        f"Изменить: /edit_profile")
 
 # ---------- ПАССАЖИР ----------
 @dp.message(F.text == "🚕 Заказать такси")
@@ -619,7 +706,7 @@ async def start_order(message: Message, state: FSMContext):
         "Напиши адрес: город, улица, дом.\n"
         "Пример: <b>Слуцк, ул. Ленина, 10</b>\n"
         "Или отправь геопозицию кнопкой ниже.\n\n"
-        "Можно из любого города — например, <b>Солигорск, ул. Мира, 5</b>.",
+        "Можно из любого города.",
         reply_markup=location_kb)
 
 @dp.message(OrderFlow.from_addr, F.content_type == ContentType.LOCATION)
@@ -628,10 +715,7 @@ async def from_geo(message: Message, state: FSMContext):
     addr = await reverse_geocode(lat, lon)
     await state.update_data(from_addr=addr, from_lat=lat, from_lon=lon)
     await state.set_state(OrderFlow.to_addr)
-    await message.answer(
-        f"📍 Откуда: {addr}\n\n"
-        f"Куда едем? Напиши адрес или отправь геопозицию.",
-        reply_markup=location_kb)
+    await message.answer(f"📍 Откуда: {addr}\n\nКуда едем?", reply_markup=location_kb)
 
 @dp.message(OrderFlow.from_addr)
 async def from_text(message: Message, state: FSMContext):
@@ -639,16 +723,13 @@ async def from_text(message: Message, state: FSMContext):
     if not g:
         await message.answer(
             "❌ Не нашёл такой адрес.\n"
-            "Уточни, пожалуйста: город, улица, дом.\n"
+            "Уточни: город, улица, дом.\n"
             "Пример: <b>Слуцк, ул. Ленина, 10</b>")
         return
     lat, lon, full = g
     await state.update_data(from_addr=full, from_lat=lat, from_lon=lon)
     await state.set_state(OrderFlow.to_addr)
-    await message.answer(
-        f"📍 Откуда: {full}\n\n"
-        f"Куда едем? Напиши адрес или отправь геопозицию.",
-        reply_markup=location_kb)
+    await message.answer(f"📍 Откуда: {full}\n\nКуда едем?", reply_markup=location_kb)
 
 @dp.message(OrderFlow.to_addr, F.content_type == ContentType.LOCATION)
 async def to_geo(message: Message, state: FSMContext):
@@ -776,12 +857,28 @@ async def cancel_passenger_order(cb):
         return
     await cb.answer("Водитель уже принял. Отмена через поддержку.", show_alert=True)
 
+@dp.callback_query(F.data.startswith("map:"))
+async def show_map(cb):
+    order_id = int(cb.data.split(":")[1])
+    order = await get_order(order_id)
+    if not order:
+        await cb.answer()
+        return
+    if order["from_lat"] is not None:
+        await cb.message.answer(
+            f"🗺 Карта: {map_url(order['from_lat'], order['from_lon'])}",
+            disable_web_page_preview=True)
+    await cb.answer()
+
 # ---------- ВОДИТЕЛЬ ----------
 @dp.message(F.text == "🟢 Выйти на линию")
 async def go_online(message: Message):
     u = await get_user(message.from_user.id)
     if not u or u["role"] != "driver":
         await message.answer("Сначала выбери роль водителя: /role")
+        return
+    if not u["profile_filled"]:
+        await message.answer("Сначала заполни анкету: /profile")
         return
     if not u["approved"]:
         await message.answer("⏳ Ты ещё не подтверждён админом. Жди.")
@@ -834,7 +931,8 @@ async def accept(cb):
             order["passenger_id"],
             f"🚗 Водитель принял заказ #{order_id}.\n"
             f"Водитель: {u['name']}, ⭐ {u['rating']:.2f}\n"
-            f"Авто: {u['car'] or '-'}",
+            f"Авто: {u['car'] or '-'}\n"
+            f"Телефон: {u['phone'] or '-'}",
             reply_markup=cancel_kb(order_id))
     except Exception:
         pass
@@ -925,7 +1023,7 @@ async def my_orders(message: Message):
             f"{o['price']} BYN")
     await message.answer("\n".join(lines))
 
-# ---------- ОТЧЁТЫ ЗА 12 ЧАСОВ ----------
+# ---------- ОТЧЁТЫ 12ч ----------
 async def build_period_report(start: datetime, end: datetime):
     s_iso = start.isoformat()
     e_iso = end.isoformat()
@@ -946,7 +1044,6 @@ async def build_period_report(start: datetime, end: datetime):
         avg = (await (await db.execute(
             "SELECT COALESCE(AVG(price),0) FROM orders WHERE status='done' AND created_at >= ? AND created_at < ?",
             (s_iso, e_iso))).fetchone())[0]
-
         cur = await db.execute("""
             SELECT u.id, u.name,
                    COUNT(o.id) AS cnt,
@@ -962,7 +1059,6 @@ async def build_period_report(start: datetime, end: datetime):
             ORDER BY earned DESC
         """, (s_iso, e_iso))
         drivers = await cur.fetchall()
-
     lines = [
         f"🧾 Отчёт за 12 часов",
         f"📅 {start.strftime('%d.%m %H:%M')} → {end.strftime('%d.%m %H:%M')}",
@@ -993,13 +1089,12 @@ async def build_period_report(start: datetime, end: datetime):
     }
 
 async def save_report(start: datetime, end: datetime):
-    text, data = await build_period_report(start, end)
+    _, data = await build_period_report(start, end)
     key = period_key(start)
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("SELECT id FROM reports WHERE period_key = ?", (key,))
         if await cur.fetchone():
             return
-        import json
         await db.execute("""
             INSERT INTO reports (period_key, period_start, period_end,
                 total_orders, done_orders, canceled_orders, revenue, avg_check,
@@ -1019,7 +1114,6 @@ async def get_reports_list():
         return await cur.fetchall()
 
 async def format_saved_report(r):
-    import json
     drivers = json.loads(r["drivers_json"] or "[]")
     start = fmt_dt(r["period_start"])
     end = fmt_dt(r["period_end"])
@@ -1067,7 +1161,7 @@ async def send_archive_page(target, rows, page):
     r = rows[page]
     text = await format_saved_report(r)
     kb = archive_nav_kb(rows, page)
-    if hasattr(target, "answer"):
+    if isinstance(target, Message):
         await target.answer(text, reply_markup=kb)
     else:
         await target.message.edit_text(text, reply_markup=kb)
@@ -1085,16 +1179,13 @@ async def archive_page_cb(cb):
         return
     await send_archive_page(cb, rows, page)
 
-# фоновая задача: закрывает прошлый период при наступлении границы
 async def report_loop():
     while True:
         try:
             now = datetime.utcnow()
-            start, end = period_bounds(now)
-            # сохраняем предыдущий период, если он ещё не сохранён
+            start, _ = period_bounds(now)
             prev_start = start - timedelta(hours=12)
-            prev_end = start
-            await save_report(prev_start, prev_end)
+            await save_report(prev_start, start)
         except Exception as e:
             print("report_loop error:", e)
         await asyncio.sleep(300)
@@ -1132,7 +1223,7 @@ async def build_drivers():
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute("""
-            SELECT u.id, u.name, u.is_online, u.approved, u.rating, u.car,
+            SELECT u.id, u.name, u.phone, u.is_online, u.approved, u.rating, u.car,
                    COUNT(o.id) AS accepted_cnt,
                    SUM(CASE WHEN o.status='done' THEN 1 ELSE 0 END) AS done_cnt,
                    SUM(CASE WHEN o.status='canceled' THEN 1 ELSE 0 END) AS cancel_cnt,
@@ -1155,8 +1246,8 @@ async def build_drivers():
         st = "✅" if r["approved"] else "⏳"
         on = "🟢" if r["is_online"] else "🔴"
         lines.append(
-            f"{st} {on} {r['name']} (id {r['id']}), авто: {r['car'] or '-'}, "
-            f"⭐ {r['rating']:.2f}\n"
+            f"{st} {on} {r['name']} (id {r['id']}), тел: {r['phone'] or '-'}, "
+            f"авто: {r['car'] or '-'}, ⭐ {r['rating']:.2f}\n"
             f"   📅 смен: {r['shift_cnt']}, ⏱ в сети: {fmt_dur(r['shift_sec'])}, "
             f"🚕 принял {r['accepted_cnt']}, 🏁 {r['done_cnt'] or 0}, "
             f"❌ {r['cancel_cnt'] or 0}, 💰 {r['earned']:.2f} BYN")
@@ -1317,8 +1408,10 @@ async def user_cmd(message: Message):
         f"👤 {u['name']} (id {uid})\n"
         f"Роль: {u['role']}, подтверждён: {'✅' if u['approved'] else '❌'}, "
         f"на линии: {'🟢' if u['is_online'] else '🔴'}\n"
+        f"Телефон: {u['phone'] or '-'}\n"
         f"Рейтинг: ⭐ {u['rating']:.2f} ({u['rating_count']} оценок)\n"
-        f"Авто: {u['car'] or '-'}\n\n"
+        f"Авто: {u['car'] or '-'}\n"
+        f"Анкета: {'заполнена' if u['profile_filled'] else 'не заполнена'}\n\n"
         f"Как пассажир: 🚕 {p['cnt']}, 🏁 {p['done_cnt'] or 0}, "
         f"❌ {p['cancel_cnt'] or 0}, 💰 {p['spent']:.2f} BYN\n"
         f"Как водитель: 🚕 {d['cnt']}, 🏁 {d['done_cnt'] or 0}, "
