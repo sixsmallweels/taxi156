@@ -269,16 +269,10 @@ class OrderFlow(StatesGroup):
 @dp.message(CommandStart())
 async def start(message: Message):
     await ensure_user(message.from_user.id, message.from_user.first_name or "user")
-    user = await get_user(message.from_user.id)
     if is_admin(message.from_user.id):
         await message.answer("Админ-панель.", reply_markup=admin_kb)
         return
-    if user and user["role"] == "driver":
-        await message.answer("Ты водитель. Нажми «Выйти на линию».", reply_markup=driver_kb)
-    elif user and user["role"] == "passenger":
-        await message.answer("Ты пассажир. Нажми «Заказать такси».", reply_markup=passenger_kb)
-    else:
-        await message.answer("Кто ты?", reply_markup=role_kb)
+    await message.answer("Кто ты?", reply_markup=role_kb)
 
 @dp.message(Command("role"))
 async def change_role(message: Message):
