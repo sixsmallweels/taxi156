@@ -45,9 +45,15 @@ async def init_db():
                 id INTEGER PRIMARY KEY,
                 name TEXT,
                 role TEXT DEFAULT 'passenger',
-                is_online INTEGER DEFAULT 0
+                is_online INTEGER DEFAULT 0,
+                approved INTEGER DEFAULT 0
             )
         """)
+        # если таблица уже была без approved — добавим колонку
+        try:
+            await db.execute("ALTER TABLE users ADD COLUMN approved INTEGER DEFAULT 0")
+        except Exception:
+            pass
         await db.execute("""
             CREATE TABLE IF NOT EXISTS orders (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -89,10 +95,24 @@ async def set_online(uid, online):
                          (1 if online else 0, uid))
         await db.commit()
 
+async def set_approved(uid, approved: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET approved = ?, is_online = 0 WHERE id = ?",
+                         (approved, uid))
+        await db.commit()
+
+async def get_pending_drivers():
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM users WHERE role='driver' AND approved=0")
+        return await cur.fetchall()
+
 async def get_online_drivers():
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        cur = await db.execute("SELECT * FROM users WHERE role='driver' AND is_online=1")
+        cur = await db.execute(
+            "SELECT * FROM users WHERE role='driver' AND is_online=1 AND approved=1")
         return await cur.fetchall()
 
 async def create_order(data):
@@ -229,6 +249,7 @@ admin_kb = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="Сводка"), KeyboardButton(text="Водители")],
         [KeyboardButton(text="Пассажиры"), KeyboardButton(text="Последние заказы")],
+        [KeyboardButton(text="Заявки")],
     ],
     resize_keyboard=True,
 )
@@ -259,6 +280,12 @@ def cancel_kb(order_id):
         [InlineKeyboardButton(text="Отменить заказ", callback_data=f"cancel:{order_id}")],
     ])
 
+def approve_kb(uid):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Подтвердить", callback_data=f"approve:{uid}"),
+         InlineKeyboardButton(text="Отклонить", callback_data=f"decline:{uid}")],
+    ])
+
 # ---------- СОСТОЯНИЯ ----------
 class OrderFlow(StatesGroup):
     from_addr = State()
@@ -281,17 +308,77 @@ async def change_role(message: Message):
 @dp.message(F.text == "Я пассажир")
 async def choose_passenger(message: Message):
     await set_role(message.from_user.id, "passenger")
+    await set_approved(message.from_user.id, 0)
     await message.answer("Готово.", reply_markup=passenger_kb)
 
 @dp.message(F.text == "Я водитель")
 async def choose_driver(message: Message):
     await set_role(message.from_user.id, "driver")
-    await message.answer("Готово. Нажми «Выйти на линию».", reply_markup=driver_kb)
+    await set_approved(message.from_user.id, 0)
+    await message.answer("Заявка отправлена админу. Жди подтверждения.")
+    if ADMIN_ID:
+        try:
+            await bot.send_message(
+                ADMIN_ID,
+                f"Новая заявка водителя:\n"
+                f"Имя: {message.from_user.first_name}\n"
+                f"ID: {message.from_user.id}\n"
+                f"Username: @{message.from_user.username or '-'}",
+                reply_markup=approve_kb(message.from_user.id),
+            )
+        except Exception:
+            pass
+
+@dp.callback_query(F.data.startswith("approve:"))
+async def approve_driver(cb):
+    if not is_admin(cb.from_user.id):
+        await cb.answer()
+        return
+    uid = int(cb.data.split(":")[1])
+    await set_approved(uid, 1)
+    await cb.message.edit_text(f"Водитель {uid} подтверждён.")
+    await cb.answer("Подтверждён")
+    try:
+        await bot.send_message(uid, "Ты подтверждён. Нажми «Выйти на линию».",
+                               reply_markup=driver_kb)
+    except Exception:
+        pass
+
+@dp.callback_query(F.data.startswith("decline:"))
+async def decline_driver(cb):
+    if not is_admin(cb.from_user.id):
+        await cb.answer()
+        return
+    uid = int(cb.data.split(":")[1])
+    await set_approved(uid, 0)
+    await cb.message.edit_text(f"Водитель {uid} отклонён.")
+    await cb.answer("Отклонён")
+    try:
+        await bot.send_message(uid, "Заявка отклонена.")
+    except Exception:
+        pass
+
+@dp.message(F.text == "Заявки")
+async def pending_btn(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    rows = await get_pending_drivers()
+    if not rows:
+        await message.answer("Заявок нет.")
+        return
+    for r in rows:
+        await message.answer(
+            f"Заявка:\nИмя: {r['name']}\nID: {r['id']}",
+            reply_markup=approve_kb(r["id"]),
+        )
 
 @dp.message(F.text == "Профиль")
 async def profile(message: Message):
     u = await get_user(message.from_user.id)
-    await message.answer(f"ID: {u['id']}\nИмя: {u['name']}\nРоль: {u['role']}")
+    await message.answer(
+        f"ID: {u['id']}\nИмя: {u['name']}\nРоль: {u['role']}\n"
+        f"Подтверждён: {'да' if u['approved'] else 'нет'}"
+    )
 
 @dp.message(F.text == "Заказать такси")
 async def start_order(message: Message, state: FSMContext):
@@ -423,6 +510,9 @@ async def go_online(message: Message):
     if not u or u["role"] != "driver":
         await message.answer("Сначала выбери роль водителя: /role")
         return
+    if not u["approved"]:
+        await message.answer("Ты ещё не подтверждён админом. Жди.")
+        return
     await set_online(message.from_user.id, True)
     await message.answer("Ты на линии.")
 
@@ -433,6 +523,10 @@ async def go_offline(message: Message):
 
 @dp.callback_query(F.data.startswith("accept:"))
 async def accept(cb):
+    u = await get_user(cb.from_user.id)
+    if not u or u["role"] != "driver" or not u["approved"]:
+        await cb.answer("Ты не подтверждённый водитель.", show_alert=True)
+        return
     order_id = int(cb.data.split(":")[1])
     ok = await accept_order(order_id, cb.from_user.id)
     if not ok:
@@ -491,10 +585,14 @@ async def build_summary():
         total_users = (await (await db.execute("SELECT COUNT(*) FROM users")).fetchone())[0]
         drivers = (await (await db.execute(
             "SELECT COUNT(*) FROM users WHERE role='driver'")).fetchone())[0]
+        approved = (await (await db.execute(
+            "SELECT COUNT(*) FROM users WHERE role='driver' AND approved=1")).fetchone())[0]
+        pending = (await (await db.execute(
+            "SELECT COUNT(*) FROM users WHERE role='driver' AND approved=0")).fetchone())[0]
         passengers = (await (await db.execute(
             "SELECT COUNT(*) FROM users WHERE role='passenger'")).fetchone())[0]
         online = (await (await db.execute(
-            "SELECT COUNT(*) FROM users WHERE role='driver' AND is_online=1")).fetchone())[0]
+            "SELECT COUNT(*) FROM users WHERE role='driver' AND is_online=1 AND approved=1")).fetchone())[0]
         total_orders = (await (await db.execute("SELECT COUNT(*) FROM orders")).fetchone())[0]
         new_orders = (await (await db.execute(
             "SELECT COUNT(*) FROM orders WHERE status='new'")).fetchone())[0]
@@ -508,7 +606,9 @@ async def build_summary():
             "SELECT COALESCE(SUM(price),0) FROM orders WHERE status='done'")).fetchone())[0]
     return (
         f"Сводка\n"
-        f"Пользователей: {total_users} (пассажиров {passengers}, водителей {drivers}, на линии {online})\n\n"
+        f"Пользователей: {total_users}\n"
+        f"Пассажиров: {passengers}\n"
+        f"Водителей: {drivers} (подтверждено {approved}, заявок {pending}, на линии {online})\n\n"
         f"Заказов всего: {total_orders}\n"
         f"новых: {new_orders}\n"
         f"в работе: {accepted}\n"
@@ -521,7 +621,7 @@ async def build_drivers():
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute("""
-            SELECT u.id, u.name, u.is_online,
+            SELECT u.id, u.name, u.is_online, u.approved,
                    COUNT(o.id) AS accepted_cnt,
                    SUM(CASE WHEN o.status='done' THEN 1 ELSE 0 END) AS done_cnt,
                    SUM(CASE WHEN o.status='canceled' THEN 1 ELSE 0 END) AS cancel_cnt,
@@ -538,8 +638,10 @@ async def build_drivers():
         return "Водителей нет."
     lines = ["Водители:"]
     for r in rows:
+        status = "подтв" if r["approved"] else "заявка"
+        online = "онлайн" if r["is_online"] else "оффлайн"
         lines.append(
-            f"{'онлайн' if r['is_online'] else 'оффлайн'} {r['name']} (id {r['id']}): "
+            f"{status} {online} {r['name']} (id {r['id']}): "
             f"принял {r['accepted_cnt']}, завершил {r['done_cnt'] or 0}, "
             f"отмен {r['cancel_cnt'] or 0}, заработал {r['earned']:.2f} BYN"
         )
@@ -651,7 +753,8 @@ async def user_cmd(message: Message):
         """, (uid,))).fetchone()
     await message.answer(
         f"{u['name']} (id {uid})\n"
-        f"Роль: {u['role']}, на линии: {'да' if u['is_online'] else 'нет'}\n"
+        f"Роль: {u['role']}, подтверждён: {'да' if u['approved'] else 'нет'}, "
+        f"на линии: {'да' if u['is_online'] else 'нет'}\n"
         f"Как пассажир: заказов {p['cnt']}, заверш. {p['done_cnt'] or 0}, "
         f"отмен {p['cancel_cnt'] or 0}, потратил {p['spent']:.2f} BYN\n"
         f"Как водитель: принял {d['cnt']}, заверш. {d['done_cnt'] or 0}, "
