@@ -670,19 +670,25 @@ async def user_cmd(message: Message):
 async def health(request):
     return web.Response(text="ok")
 
-def run_web():
+async def polling_task():
+    await bot.delete_webhook(drop_pending_updates=True)
+    await dp.start_polling(bot)
+
+async def main():
+    await init_db()
+    asyncio.create_task(polling_task())
+
     app = web.Application()
     app.router.add_get("/", health)
     app.router.add_get("/health", health)
-    port = int(os.getenv("PORT", "8080"))
-    web.run_app(app, host="0.0.0.0", port=port, print=None)
-
-# ---------- ЗАПУСК ----------
-async def main():
-    await init_db()
-    threading.Thread(target=run_web, daemon=True).start()
-    await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot)
+    port = int(os.getenv("PORT", "10000"))
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    print(f"Web server started on port {port}")
+    while True:
+        await asyncio.sleep(3600)
 
 if __name__ == "__main__":
     asyncio.run(main())
