@@ -492,13 +492,6 @@ async def my_orders(message: Message):
     await message.answer("\n".join(lines))
 
 # ---------- АДМИНКА ----------
-def admin_only(func):
-    async def wrapper(message: Message, *a, **kw):
-        if not is_admin(message.from_user.id):
-            return
-        return await func(message, *a, **kw)
-    return wrapper
-
 async def build_summary():
     async with aiosqlite.connect(DB_PATH) as db:
         total_users = (await (await db.execute("SELECT COUNT(*) FROM users")).fetchone())[0]
@@ -600,33 +593,39 @@ async def build_orders():
     return "\n".join(lines)
 
 @dp.message(Command("stats"))
-@admin_only
 async def stats_cmd(message: Message):
+    if not is_admin(message.from_user.id):
+        return
     await message.answer(await build_summary())
 
 @dp.message(F.text == "Сводка")
-@admin_only
 async def stats_btn(message: Message):
+    if not is_admin(message.from_user.id):
+        return
     await message.answer(await build_summary())
 
 @dp.message(F.text == "Водители")
-@admin_only
 async def drivers_btn(message: Message):
+    if not is_admin(message.from_user.id):
+        return
     await message.answer(await build_drivers())
 
 @dp.message(F.text == "Пассажиры")
-@admin_only
 async def top_btn(message: Message):
+    if not is_admin(message.from_user.id):
+        return
     await message.answer(await build_top())
 
 @dp.message(F.text == "Последние заказы")
-@admin_only
 async def orders_btn(message: Message):
+    if not is_admin(message.from_user.id):
+        return
     await message.answer(await build_orders())
 
 @dp.message(Command("user"))
-@admin_only
 async def user_cmd(message: Message):
+    if not is_admin(message.from_user.id):
+        return
     parts = message.text.split()
     if len(parts) < 2:
         await message.answer("Формат: /user <id>")
@@ -669,18 +668,12 @@ async def user_cmd(message: Message):
 async def health(request):
     return web.Response(text="ok")
 
-async def polling_task():
-    await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot)
-
 async def main():
     await init_db()
 
-    # 1. Сначала поднимаем веб-сервер, чтобы Render сразу увидел порт
     app = web.Application()
     app.router.add_get("/", health)
     app.router.add_get("/health", health)
-
     port = int(os.getenv("PORT", "10000"))
     runner = web.AppRunner(app)
     await runner.setup()
@@ -688,12 +681,8 @@ async def main():
     await site.start()
     print(f"WEB SERVER STARTED ON PORT {port}")
 
-    # 2. Потом запускаем бота в фоне
-    asyncio.create_task(polling_task())
-
-    # 3. Держим программу живой
-    while True:
-        await asyncio.sleep(3600)
+    await bot.delete_webhook(drop_pending_updates=True)
+    await dp.start_polling(bot)
 
 if __name__ == "__main__":
     asyncio.run(main())
