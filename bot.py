@@ -1,6 +1,5 @@
 import asyncio
 import os
-import threading
 from datetime import datetime
 
 import aiosqlite
@@ -676,17 +675,23 @@ async def polling_task():
 
 async def main():
     await init_db()
-    asyncio.create_task(polling_task())
 
+    # 1. Сначала поднимаем веб-сервер, чтобы Render сразу увидел порт
     app = web.Application()
     app.router.add_get("/", health)
     app.router.add_get("/health", health)
+
     port = int(os.getenv("PORT", "10000"))
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
-    print(f"Web server started on port {port}")
+    print(f"WEB SERVER STARTED ON PORT {port}")
+
+    # 2. Потом запускаем бота в фоне
+    asyncio.create_task(polling_task())
+
+    # 3. Держим программу живой
     while True:
         await asyncio.sleep(3600)
 
