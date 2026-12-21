@@ -1,6 +1,6 @@
 import asyncio
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import aiosqlite
 from aiohttp import web
@@ -23,19 +23,44 @@ from geopy.distance import geodesic
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 CITY = "Слуцк, Беларусь"
-BASE_FARE = 3.0
-PER_KM = 0.7
 DB_PATH = "taxi.db"
+
+# тарифы: базовая посадка + за км
+TARIFFS = {
+    "economy":  {"title": "Эконом",  "base": 3.0, "per_km": 0.7},
+    "comfort":  {"title": "Комфорт", "base": 5.0, "per_km": 1.0},
+    "business": {"title": "Бизнес",  "base": 8.0, "per_km": 1.5},
+}
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN не задан")
 
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher(storage=MemoryStorage())
-geolocator = Nominatim(user_agent="slutsk-taxi")
+geolocator = Nominatim(user_agent="slutsk-taxi-pro")
 
 def is_admin(uid: int) -> bool:
     return ADMIN_ID != 0 and uid == ADMIN_ID
+
+def now_iso() -> str:
+    return datetime.utcnow().isoformat()
+
+def fmt_dt(s):
+    if not s:
+        return "-"
+    try:
+        return datetime.fromisoformat(s).strftime("%d.%m %H:%M")
+    except Exception:
+        return s
+
+def fmt_dur(sec):
+    if sec is None:
+        return "-"
+    sec = int(sec)
+    h, m = divmod(sec // 60, 60)
+    if h:
+        return f"{h}ч {m}м"
+    return f"{m}м"
 
 # ---------- БАЗА ----------
 async def init_db():
@@ -44,16 +69,31 @@ async def init_db():
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY,
                 name TEXT,
+                username TEXT,
                 role TEXT DEFAULT 'passenger',
                 is_online INTEGER DEFAULT 0,
-                approved INTEGER DEFAULT 0
+                approved INTEGER DEFAULT 0,
+                rating REAL DEFAULT 5.0,
+                rating_count INTEGER DEFAULT 0,
+                car TEXT DEFAULT '',
+                phone TEXT DEFAULT '',
+                created_at TEXT
             )
         """)
-        # если таблица уже была без approved — добавим колонку
-        try:
-            await db.execute("ALTER TABLE users ADD COLUMN approved INTEGER DEFAULT 0")
-        except Exception:
-            pass
+        for col, ddl in [
+            ("approved", "ALTER TABLE users ADD COLUMN approved INTEGER DEFAULT 0"),
+            ("rating", "ALTER TABLE users ADD COLUMN rating REAL DEFAULT 5.0"),
+            ("rating_count", "ALTER TABLE users ADD COLUMN rating_count INTEGER DEFAULT 0"),
+            ("car", "ALTER TABLE users ADD COLUMN car TEXT DEFAULT ''"),
+            ("phone", "ALTER TABLE users ADD COLUMN phone TEXT DEFAULT ''"),
+            ("username", "ALTER TABLE users ADD COLUMN username TEXT"),
+            ("created_at", "ALTER TABLE users ADD COLUMN created_at TEXT"),
+        ]:
+            try:
+                await db.execute(ddl)
+            except Exception:
+                pass
+
         await db.execute("""
             CREATE TABLE IF NOT EXISTS orders (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -62,27 +102,72 @@ async def init_db():
                 from_addr TEXT, from_lat REAL, from_lon REAL,
                 to_addr TEXT, to_lat REAL, to_lon REAL,
                 distance_km REAL, price REAL,
+                tariff TEXT DEFAULT 'economy',
+                payment TEXT DEFAULT 'cash',
+                comment TEXT DEFAULT '',
+                scheduled_at TEXT,
                 status TEXT DEFAULT 'new',
                 created_at TEXT,
                 accepted_at TEXT,
+                arrived_at TEXT,
+                started_at TEXT,
                 finished_at TEXT,
-                canceled_at TEXT
+                canceled_at TEXT,
+                cancel_by TEXT,
+                cancel_reason TEXT,
+                rating INTEGER,
+                review TEXT
+            )
+        """)
+        for ddl in [
+            "ALTER TABLE orders ADD COLUMN tariff TEXT DEFAULT 'economy'",
+            "ALTER TABLE orders ADD COLUMN payment TEXT DEFAULT 'cash'",
+            "ALTER TABLE orders ADD COLUMN comment TEXT DEFAULT ''",
+            "ALTER TABLE orders ADD COLUMN scheduled_at TEXT",
+            "ALTER TABLE orders ADD COLUMN arrived_at TEXT",
+            "ALTER TABLE orders ADD COLUMN started_at TEXT",
+            "ALTER TABLE orders ADD COLUMN cancel_by TEXT",
+            "ALTER TABLE orders ADD COLUMN cancel_reason TEXT",
+            "ALTER TABLE orders ADD COLUMN rating INTEGER",
+            "ALTER TABLE orders ADD COLUMN review TEXT",
+        ]:
+            try:
+                await db.execute(ddl)
+            except Exception:
+                pass
+
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS shifts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                driver_id INTEGER,
+                started_at TEXT,
+                ended_at TEXT,
+                orders_done INTEGER DEFAULT 0,
+                earned REAL DEFAULT 0,
+                online INTEGER DEFAULT 1
             )
         """)
         await db.commit()
 
+# ---------- ПОЛЬЗОВАТЕЛИ ----------
 async def get_user(uid):
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute("SELECT * FROM users WHERE id = ?", (uid,))
         return await cur.fetchone()
 
-async def ensure_user(uid, name):
+async def ensure_user(uid, name, username=None):
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("SELECT id FROM users WHERE id = ?", (uid,))
-        if not await cur.fetchone():
-            await db.execute("INSERT INTO users (id, name) VALUES (?, ?)", (uid, name))
-            await db.commit()
+        row = await cur.fetchone()
+        if not row:
+            await db.execute(
+                "INSERT INTO users (id, name, username, created_at) VALUES (?, ?, ?, ?)",
+                (uid, name, username, now_iso()))
+        else:
+            await db.execute("UPDATE users SET name = ?, username = ? WHERE id = ?",
+                             (name, username, uid))
+        await db.commit()
 
 async def set_role(uid, role):
     async with aiosqlite.connect(DB_PATH) as db:
@@ -101,11 +186,35 @@ async def set_approved(uid, approved: int):
                          (approved, uid))
         await db.commit()
 
+async def set_car(uid, car):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET car = ? WHERE id = ?", (car, uid))
+        await db.commit()
+
+async def set_phone(uid, phone):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET phone = ? WHERE id = ?", (phone, uid))
+        await db.commit()
+
+async def add_rating(uid, score: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT rating, rating_count FROM users WHERE id = ?", (uid,))
+        row = await cur.fetchone()
+        if not row:
+            return
+        cnt = row["rating_count"] or 0
+        rating = row["rating"] or 5.0
+        new_cnt = cnt + 1
+        new_rating = round((rating * cnt + score) / new_cnt, 2)
+        await db.execute("UPDATE users SET rating = ?, rating_count = ? WHERE id = ?",
+                         (new_rating, new_cnt, uid))
+        await db.commit()
+
 async def get_pending_drivers():
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        cur = await db.execute(
-            "SELECT * FROM users WHERE role='driver' AND approved=0")
+        cur = await db.execute("SELECT * FROM users WHERE role='driver' AND approved=0")
         return await cur.fetchall()
 
 async def get_online_drivers():
@@ -115,19 +224,68 @@ async def get_online_drivers():
             "SELECT * FROM users WHERE role='driver' AND is_online=1 AND approved=1")
         return await cur.fetchall()
 
+# ---------- СМЕНЫ ----------
+async def open_shift(uid):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT id FROM shifts WHERE driver_id = ? AND online = 1", (uid,))
+        if await cur.fetchone():
+            return
+        await db.execute(
+            "INSERT INTO shifts (driver_id, started_at, online) VALUES (?, ?, 1)",
+            (uid, now_iso()))
+        await db.commit()
+
+async def close_shift(uid):
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM shifts WHERE driver_id = ? AND online = 1", (uid,))
+        row = await cur.fetchone()
+        if not row:
+            return
+        await db.execute(
+            "UPDATE shifts SET ended_at = ?, online = 0 WHERE id = ?",
+            (now_iso(), row["id"]))
+        await db.commit()
+
+async def get_current_shift(uid):
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM shifts WHERE driver_id = ? AND online = 1", (uid,))
+        return await cur.fetchone()
+
+async def bump_shift_order(driver_id, price):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT id FROM shifts WHERE driver_id = ? AND online = 1", (driver_id,))
+        row = await cur.fetchone()
+        if not row:
+            return
+        await db.execute(
+            "UPDATE shifts SET orders_done = orders_done + 1, earned = earned + ? WHERE id = ?",
+            (price, row["id"]))
+        await db.commit()
+
+# ---------- ЗАКАЗЫ ----------
 async def create_order(data):
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("""
             INSERT INTO orders
             (passenger_id, from_addr, from_lat, from_lon, to_addr, to_lat, to_lon,
-             distance_km, price, status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?)
+             distance_km, price, tariff, payment, comment, scheduled_at, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?)
         """, (
             data["passenger_id"],
             data["from_addr"], data["from_lat"], data["from_lon"],
             data["to_addr"], data["to_lat"], data["to_lon"],
             data["distance_km"], data["price"],
-            datetime.utcnow().isoformat(),
+            data.get("tariff", "economy"),
+            data.get("payment", "cash"),
+            data.get("comment", ""),
+            data.get("scheduled_at"),
+            now_iso(),
         ))
         await db.commit()
         return cur.lastrowid
@@ -147,53 +305,79 @@ async def accept_order(order_id, driver_id):
         await db.execute(
             "UPDATE orders SET driver_id = ?, status = 'accepted', accepted_at = ? "
             "WHERE id = ?",
-            (driver_id, datetime.utcnow().isoformat(), order_id)
-        )
+            (driver_id, now_iso(), order_id))
         await db.commit()
         return True
 
-async def finish_order(order_id):
+async def set_order_status(order_id, status):
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "UPDATE orders SET status = 'done', finished_at = ? WHERE id = ?",
-            (datetime.utcnow().isoformat(), order_id)
-        )
+        field = {
+            "arrived": "arrived_at",
+            "in_progress": "started_at",
+            "done": "finished_at",
+        }.get(status)
+        if field:
+            await db.execute(
+                f"UPDATE orders SET status = ?, {field} = ? WHERE id = ?",
+                (status, now_iso(), order_id))
+        else:
+            await db.execute("UPDATE orders SET status = ? WHERE id = ?",
+                             (status, order_id))
         await db.commit()
-        return True
 
-async def cancel_order(order_id, passenger_id):
+async def cancel_order(order_id, passenger_id=None, driver_id=None,
+                       by="passenger", reason=""):
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
-            "SELECT status, passenger_id FROM orders WHERE id = ?", (order_id,))
+            "SELECT status, passenger_id, driver_id FROM orders WHERE id = ?",
+            (order_id,))
         row = await cur.fetchone()
         if not row:
-            return False
-        status, pid = row
-        if pid != passenger_id or status != "new":
-            return False
+            return False, "not_found"
+        status, pid, did = row
+        if status in ("done", "canceled"):
+            return False, "closed"
+        if passenger_id is not None and pid != passenger_id:
+            return False, "not_owner"
+        if driver_id is not None and did != driver_id:
+            return False, "not_owner"
         await db.execute(
-            "UPDATE orders SET status = 'canceled', canceled_at = ? WHERE id = ?",
-            (datetime.utcnow().isoformat(), order_id)
-        )
+            "UPDATE orders SET status='canceled', canceled_at=?, cancel_by=?, cancel_reason=? "
+            "WHERE id=?",
+            (now_iso(), by, reason, order_id))
         await db.commit()
-        return True
+        return True, "ok"
+
+async def rate_order(order_id, score, review=None):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE orders SET rating = ?, review = ? WHERE id = ?",
+                         (score, review, order_id))
+        await db.commit()
 
 async def user_orders(uid):
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute(
             "SELECT * FROM orders WHERE passenger_id = ? OR driver_id = ? "
-            "ORDER BY id DESC LIMIT 10", (uid, uid)
-        )
+            "ORDER BY id DESC LIMIT 15", (uid, uid))
         return await cur.fetchall()
 
 async def active_passenger_order(uid):
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute(
-            "SELECT * FROM orders WHERE passenger_id = ? AND status IN ('new','accepted') "
-            "ORDER BY id DESC LIMIT 1", (uid,)
-        )
+            "SELECT * FROM orders WHERE passenger_id = ? "
+            "AND status IN ('new','accepted','arrived','in_progress') "
+            "ORDER BY id DESC LIMIT 1", (uid,))
+        return await cur.fetchone()
+
+async def active_driver_order(driver_id):
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM orders WHERE driver_id = ? "
+            "AND status IN ('accepted','arrived','in_progress') "
+            "ORDER BY id DESC LIMIT 1", (driver_id,))
         return await cur.fetchone()
 
 # ---------- ГЕО ----------
@@ -219,45 +403,64 @@ async def reverse_geocode(lat, lon):
             return f"{lat:.5f}, {lon:.5f}"
     return await asyncio.to_thread(_sync)
 
-def calc_price(a, b):
+def calc_price(tariff, a, b):
+    t = TARIFFS.get(tariff, TARIFFS["economy"])
     dist = round(geodesic(a, b).kilometers, 2)
-    return dist, round(BASE_FARE + PER_KM * dist, 2)
+    price = round(t["base"] + t["per_km"] * dist, 2)
+    return dist, price
+
+def eta_minutes(driver_loc, pickup_loc):
+    # грубая оценка: 3 мин на подачу + 2 мин/км
+    try:
+        d = geodesic(driver_loc, pickup_loc).kilometers
+    except Exception:
+        d = 0
+    return max(1, int(round(3 + d * 2)))
 
 # ---------- КНОПКИ ----------
 role_kb = ReplyKeyboardMarkup(
     keyboard=[[KeyboardButton(text="Я пассажир"), KeyboardButton(text="Я водитель")]],
-    resize_keyboard=True,
-)
+    resize_keyboard=True)
 
 passenger_kb = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="Заказать такси")],
         [KeyboardButton(text="Мои заказы"), KeyboardButton(text="Профиль")],
-    ],
-    resize_keyboard=True,
-)
+    ], resize_keyboard=True)
 
 driver_kb = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="Выйти на линию"), KeyboardButton(text="Уйти с линии")],
-        [KeyboardButton(text="Мои поездки")],
-    ],
-    resize_keyboard=True,
-)
+        [KeyboardButton(text="Моя смена"), KeyboardButton(text="Мои поездки")],
+    ], resize_keyboard=True)
 
 admin_kb = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="Сводка"), KeyboardButton(text="Водители")],
-        [KeyboardButton(text="Пассажиры"), KeyboardButton(text="Последние заказы")],
-        [KeyboardButton(text="Заявки")],
-    ],
-    resize_keyboard=True,
-)
+        [KeyboardButton(text="Смены"), KeyboardButton(text="Пассажиры")],
+        [KeyboardButton(text="Последние заказы"), KeyboardButton(text="Заявки")],
+    ], resize_keyboard=True)
 
 location_kb = ReplyKeyboardMarkup(
     keyboard=[[KeyboardButton(text="Отправить геопозицию", request_location=True)]],
-    resize_keyboard=True,
-)
+    resize_keyboard=True)
+
+tariff_kb = InlineKeyboardMarkup(inline_keyboard=[
+    [InlineKeyboardButton(text="Эконом", callback_data="tariff:economy")],
+    [InlineKeyboardButton(text="Комфорт", callback_data="tariff:comfort")],
+    [InlineKeyboardButton(text="Бизнес", callback_data="tariff:business")],
+])
+
+when_kb = InlineKeyboardMarkup(inline_keyboard=[
+    [InlineKeyboardButton(text="Сейчас", callback_data="when:now")],
+    [InlineKeyboardButton(text="Через 15 мин", callback_data="when:15")],
+    [InlineKeyboardButton(text="Через 30 мин", callback_data="when:30")],
+])
+
+payment_kb = InlineKeyboardMarkup(inline_keyboard=[
+    [InlineKeyboardButton(text="Наличные", callback_data="pay:cash")],
+    [InlineKeyboardButton(text="Карта", callback_data="pay:card")],
+])
 
 confirm_kb = InlineKeyboardMarkup(inline_keyboard=[
     [InlineKeyboardButton(text="Подтвердить", callback_data="confirm:yes"),
@@ -270,14 +473,33 @@ def driver_order_kb(order_id):
          InlineKeyboardButton(text="Отклонить", callback_data=f"reject:{order_id}")],
     ])
 
-def finish_kb(order_id):
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Завершить поездку", callback_data=f"finish:{order_id}")],
-    ])
+def driver_stage_kb(order_id, stage):
+    if stage == "accepted":
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Я на месте", callback_data=f"arrived:{order_id}")],
+        ])
+    if stage == "arrived":
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Начать поездку", callback_data=f"start:{order_id}")],
+        ])
+    if stage == "in_progress":
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Завершить поездку", callback_data=f"finish:{order_id}")],
+        ])
+    return None
 
 def cancel_kb(order_id):
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Отменить заказ", callback_data=f"cancel:{order_id}")],
+    ])
+
+def rate_kb(order_id):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="1", callback_data=f"rate:{order_id}:1"),
+         InlineKeyboardButton(text="2", callback_data=f"rate:{order_id}:2"),
+         InlineKeyboardButton(text="3", callback_data=f"rate:{order_id}:3"),
+         InlineKeyboardButton(text="4", callback_data=f"rate:{order_id}:4"),
+         InlineKeyboardButton(text="5", callback_data=f"rate:{order_id}:5")],
     ])
 
 def approve_kb(uid):
@@ -290,12 +512,20 @@ def approve_kb(uid):
 class OrderFlow(StatesGroup):
     from_addr = State()
     to_addr = State()
+    tariff = State()
+    when = State()
+    payment = State()
+    comment = State()
     confirm = State()
+
+class DriverFlow(StatesGroup):
+    car = State()
 
 # ---------- ХЕНДЛЕРЫ ----------
 @dp.message(CommandStart())
 async def start(message: Message):
-    await ensure_user(message.from_user.id, message.from_user.first_name or "user")
+    await ensure_user(message.from_user.id, message.from_user.first_name or "user",
+                      message.from_user.username)
     if is_admin(message.from_user.id):
         await message.answer("Админ-панель.", reply_markup=admin_kb)
         return
@@ -308,13 +538,19 @@ async def change_role(message: Message):
 @dp.message(F.text == "Я пассажир")
 async def choose_passenger(message: Message):
     await set_role(message.from_user.id, "passenger")
-    await set_approved(message.from_user.id, 0)
     await message.answer("Готово.", reply_markup=passenger_kb)
 
 @dp.message(F.text == "Я водитель")
-async def choose_driver(message: Message):
+async def choose_driver(message: Message, state: FSMContext):
     await set_role(message.from_user.id, "driver")
-    await set_approved(message.from_user.id, 0)
+    await state.set_state(DriverFlow.car)
+    await message.answer("Напиши марку и номер авто (например: Skoda Octavia, AB1234-5).")
+
+@dp.message(DriverFlow.car)
+async def driver_car(message: Message, state: FSMContext):
+    await set_car(message.from_user.id, message.text.strip())
+    await state.clear()
+    u = await get_user(message.from_user.id)
     await message.answer("Заявка отправлена админу. Жди подтверждения.")
     if ADMIN_ID:
         try:
@@ -323,9 +559,9 @@ async def choose_driver(message: Message):
                 f"Новая заявка водителя:\n"
                 f"Имя: {message.from_user.first_name}\n"
                 f"ID: {message.from_user.id}\n"
+                f"Авто: {message.text.strip()}\n"
                 f"Username: @{message.from_user.username or '-'}",
-                reply_markup=approve_kb(message.from_user.id),
-            )
+                reply_markup=approve_kb(message.from_user.id))
         except Exception:
             pass
 
@@ -368,18 +604,19 @@ async def pending_btn(message: Message):
         return
     for r in rows:
         await message.answer(
-            f"Заявка:\nИмя: {r['name']}\nID: {r['id']}",
-            reply_markup=approve_kb(r["id"]),
-        )
+            f"Заявка:\nИмя: {r['name']}\nID: {r['id']}\nАвто: {r['car'] or '-'}",
+            reply_markup=approve_kb(r["id"]))
 
 @dp.message(F.text == "Профиль")
 async def profile(message: Message):
     u = await get_user(message.from_user.id)
     await message.answer(
         f"ID: {u['id']}\nИмя: {u['name']}\nРоль: {u['role']}\n"
-        f"Подтверждён: {'да' if u['approved'] else 'нет'}"
-    )
+        f"Подтверждён: {'да' if u['approved'] else 'нет'}\n"
+        f"Рейтинг: {u['rating']:.2f} ({u['rating_count']} оценок)\n"
+        f"Авто: {u['car'] or '-'}")
 
+# ---------- ПАССАЖИР: ЗАКАЗ ----------
 @dp.message(F.text == "Заказать такси")
 async def start_order(message: Message, state: FSMContext):
     u = await get_user(message.from_user.id)
@@ -389,9 +626,9 @@ async def start_order(message: Message, state: FSMContext):
     active = await active_passenger_order(message.from_user.id)
     if active:
         await message.answer(
-            f"У тебя уже есть активный заказ #{active['id']}. Отмени его, если хочешь новый.",
-            reply_markup=cancel_kb(active["id"]),
-        )
+            f"У тебя уже есть активный заказ #{active['id']} ({active['status']}). "
+            f"Отмени его, если хочешь новый.",
+            reply_markup=cancel_kb(active["id"]))
         return
     await state.set_state(OrderFlow.from_addr)
     await message.answer("Откуда едем? Напиши адрес или отправь геопозицию.",
@@ -421,7 +658,8 @@ async def to_geo(message: Message, state: FSMContext):
     lat, lon = message.location.latitude, message.location.longitude
     addr = await reverse_geocode(lat, lon)
     await state.update_data(to_addr=addr, to_lat=lat, to_lon=lon)
-    await show_price(message, state)
+    await state.set_state(OrderFlow.tariff)
+    await message.answer("Выбери класс:", reply_markup=tariff_kb)
 
 @dp.message(OrderFlow.to_addr)
 async def to_text(message: Message, state: FSMContext):
@@ -431,24 +669,57 @@ async def to_text(message: Message, state: FSMContext):
         return
     lat, lon, full = g
     await state.update_data(to_addr=full, to_lat=lat, to_lon=lon)
-    await show_price(message, state)
+    await state.set_state(OrderFlow.tariff)
+    await message.answer("Выбери класс:", reply_markup=tariff_kb)
 
-async def show_price(message, state):
+@dp.callback_query(F.data.startswith("tariff:"), OrderFlow.tariff)
+async def choose_tariff(cb, state: FSMContext):
+    await state.update_data(tariff=cb.data.split(":")[1])
+    await state.set_state(OrderFlow.when)
+    await cb.message.edit_text("Когда подать машину?", reply_markup=when_kb)
+    await cb.answer()
+
+@dp.callback_query(F.data.startswith("when:"), OrderFlow.when)
+async def choose_when(cb, state: FSMContext):
+    w = cb.data.split(":")[1]
+    await state.update_data(when=w)
+    await state.set_state(OrderFlow.payment)
+    await cb.message.edit_text("Способ оплаты?", reply_markup=payment_kb)
+    await cb.answer()
+
+@dp.callback_query(F.data.startswith("pay:"), OrderFlow.payment)
+async def choose_pay(cb, state: FSMContext):
+    await state.update_data(payment=cb.data.split(":")[1])
+    await state.set_state(OrderFlow.comment)
+    await cb.message.edit_text("Комментарий водителю? Напиши текстом или «-».")
+    await cb.answer()
+
+@dp.message(OrderFlow.comment)
+async def got_comment(message: Message, state: FSMContext):
+    comment = "" if message.text.strip() == "-" else message.text.strip()
     data = await state.get_data()
-    dist, price = calc_price(
-        (data["from_lat"], data["from_lon"]),
-        (data["to_lat"], data["to_lon"]),
-    )
-    await state.update_data(distance_km=dist, price=price)
+    tariff = data.get("tariff", "economy")
+    dist, price = calc_price(tariff, (data["from_lat"], data["from_lon"]),
+                             (data["to_lat"], data["to_lon"]))
+    scheduled = None
+    if data.get("when") not in (None, "now"):
+        scheduled = (datetime.utcnow() + timedelta(minutes=int(data["when"]))).isoformat()
+    await state.update_data(distance_km=dist, price=price, comment=comment,
+                            scheduled_at=scheduled)
     await state.set_state(OrderFlow.confirm)
+    when_txt = "Сейчас" if data.get("when") == "now" else f"Через {data.get('when')} мин"
     await message.answer(
+        f"Проверь заказ:\n\n"
         f"Откуда: {data['from_addr']}\n"
         f"Куда: {data['to_addr']}\n"
+        f"Класс: {TARIFFS[tariff]['title']}\n"
+        f"Когда: {when_txt}\n"
+        f"Оплата: {'Наличные' if data.get('payment') == 'cash' else 'Карта'}\n"
         f"Расстояние: {dist} км\n"
-        f"Цена: {price} BYN\n\n"
-        "Подтверждаешь заказ?",
-        reply_markup=confirm_kb,
-    )
+        f"Цена: {price} BYN\n"
+        f"Комментарий: {comment or '-'}\n\n"
+        "Подтверждаешь?",
+        reply_markup=confirm_kb)
 
 @dp.callback_query(F.data == "confirm:no", OrderFlow.confirm)
 async def cancel_confirm(cb, state: FSMContext):
@@ -466,14 +737,18 @@ async def confirm_order(cb, state: FSMContext):
         "to_addr": data["to_addr"],
         "to_lat": data["to_lat"], "to_lon": data["to_lon"],
         "distance_km": data["distance_km"], "price": data["price"],
+        "tariff": data.get("tariff", "economy"),
+        "payment": data.get("payment", "cash"),
+        "comment": data.get("comment", ""),
+        "scheduled_at": data.get("scheduled_at"),
     })
     await state.clear()
     await cb.message.answer(
         f"Заказ #{order_id} создан. Ищу водителя...",
-        reply_markup=cancel_kb(order_id),
-    )
+        reply_markup=cancel_kb(order_id))
     await cb.answer()
     await bot.send_message(cb.from_user.id, "Меню:", reply_markup=passenger_kb)
+
     for d in await get_online_drivers():
         try:
             await bot.send_message(
@@ -481,29 +756,39 @@ async def confirm_order(cb, state: FSMContext):
                 f"Новый заказ #{order_id}\n"
                 f"Откуда: {data['from_addr']}\n"
                 f"Куда: {data['to_addr']}\n"
+                f"Класс: {TARIFFS[data.get('tariff', 'economy')]['title']}\n"
+                f"Оплата: {'Наличные' if data.get('payment') == 'cash' else 'Карта'}\n"
                 f"Расстояние: {data['distance_km']} км\n"
-                f"Цена: {data['price']} BYN",
-                reply_markup=driver_order_kb(order_id),
-            )
+                f"Цена: {data['price']} BYN\n"
+                f"Комментарий: {data.get('comment') or '-'}",
+                reply_markup=driver_order_kb(order_id))
         except Exception:
             pass
 
+# ---------- ОТМЕНА ----------
 @dp.callback_query(F.data.startswith("cancel:"))
 async def cancel_passenger_order(cb):
     order_id = int(cb.data.split(":")[1])
-    ok = await cancel_order(order_id, cb.from_user.id)
-    if not ok:
-        await cb.answer("Нельзя отменить: водитель уже принял или это не твой заказ.",
-                        show_alert=True)
+    order = await get_order(order_id)
+    if not order or order["passenger_id"] != cb.from_user.id:
+        await cb.answer("Это не твой заказ.", show_alert=True)
         return
-    await cb.message.edit_text(f"Заказ #{order_id} отменён.")
-    await cb.answer("Отменено")
-    for d in await get_online_drivers():
-        try:
-            await bot.send_message(d["id"], f"Заказ #{order_id} отменён пассажиром.")
-        except Exception:
-            pass
+    if order["status"] == "new":
+        ok, _ = await cancel_order(order_id, passenger_id=cb.from_user.id, by="passenger")
+        if ok:
+            await cb.message.edit_text(f"Заказ #{order_id} отменён.")
+            await cb.answer("Отменено")
+            for d in await get_online_drivers():
+                try:
+                    await bot.send_message(d["id"], f"Заказ #{order_id} отменён пассажиром.")
+                except Exception:
+                    pass
+        else:
+            await cb.answer("Нельзя отменить.", show_alert=True)
+        return
+    await cb.answer("Водитель уже принял. Отмена через поддержку.", show_alert=True)
 
+# ---------- ВОДИТЕЛЬ ----------
 @dp.message(F.text == "Выйти на линию")
 async def go_online(message: Message):
     u = await get_user(message.from_user.id)
@@ -514,12 +799,29 @@ async def go_online(message: Message):
         await message.answer("Ты ещё не подтверждён админом. Жди.")
         return
     await set_online(message.from_user.id, True)
+    await open_shift(message.from_user.id)
     await message.answer("Ты на линии.")
 
 @dp.message(F.text == "Уйти с линии")
 async def go_offline(message: Message):
     await set_online(message.from_user.id, False)
-    await message.answer("Ты не на линии.")
+    await close_shift(message.from_user.id)
+    await message.answer("Ты не на линии. Смена закрыта.")
+
+@dp.message(F.text == "Моя смена")
+async def my_shift(message: Message):
+    u = await get_user(message.from_user.id)
+    if not u or u["role"] != "driver":
+        await message.answer("Только для водителей.")
+        return
+    sh = await get_current_shift(message.from_user.id)
+    if not sh:
+        await message.answer("Смена не открыта.")
+        return
+    await message.answer(
+        f"Смена открыта: {fmt_dt(sh['started_at'])}\n"
+        f"Заказов: {sh['orders_done']}\n"
+        f"Заработал: {sh['earned']:.2f} BYN")
 
 @dp.callback_query(F.data.startswith("accept:"))
 async def accept(cb):
@@ -537,12 +839,15 @@ async def accept(cb):
         f"Заказ #{order_id} принят.\n"
         f"Откуда: {order['from_addr']}\nКуда: {order['to_addr']}\n"
         f"Цена: {order['price']} BYN",
-        reply_markup=finish_kb(order_id),
-    )
+        reply_markup=driver_stage_kb(order_id, "accepted"))
     await cb.answer()
     try:
-        await bot.send_message(order["passenger_id"],
-                               f"Водитель принял заказ #{order_id}.")
+        await bot.send_message(
+            order["passenger_id"],
+            f"Водитель принял заказ #{order_id}.\n"
+            f"Водитель: {u['name']}, рейтинг {u['rating']:.2f}\n"
+            f"Авто: {u['car'] or '-'}",
+            reply_markup=cancel_kb(order_id))
     except Exception:
         pass
 
@@ -551,21 +856,74 @@ async def reject(cb):
     await cb.answer("Отклонено")
     await cb.message.delete()
 
+@dp.callback_query(F.data.startswith("arrived:"))
+async def arrived(cb):
+    order_id = int(cb.data.split(":")[1])
+    order = await get_order(order_id)
+    if not order or order["driver_id"] != cb.from_user.id:
+        await cb.answer("Не твой заказ", show_alert=True)
+        return
+    await set_order_status(order_id, "arrived")
+    await cb.message.edit_text(f"Заказ #{order_id}: ты на месте.",
+                               reply_markup=driver_stage_kb(order_id, "arrived"))
+    await cb.answer()
+    try:
+        await bot.send_message(order["passenger_id"],
+                               f"Водитель на месте. Заказ #{order_id}.")
+    except Exception:
+        pass
+
+@dp.callback_query(F.data.startswith("start:"))
+async def start_trip(cb):
+    order_id = int(cb.data.split(":")[1])
+    order = await get_order(order_id)
+    if not order or order["driver_id"] != cb.from_user.id:
+        await cb.answer("Не твой заказ", show_alert=True)
+        return
+    await set_order_status(order_id, "in_progress")
+    await cb.message.edit_text(f"Заказ #{order_id}: поездка началась.",
+                               reply_markup=driver_stage_kb(order_id, "in_progress"))
+    await cb.answer()
+    try:
+        await bot.send_message(order["passenger_id"],
+                               f"Поездка #{order_id} началась.")
+    except Exception:
+        pass
+
 @dp.callback_query(F.data.startswith("finish:"))
 async def finish(cb):
     order_id = int(cb.data.split(":")[1])
     order = await get_order(order_id)
     if not order or order["driver_id"] != cb.from_user.id:
-        await cb.answer("Это не твой заказ", show_alert=True)
+        await cb.answer("Не твой заказ", show_alert=True)
         return
-    await finish_order(order_id)
-    await cb.message.edit_text(f"Заказ #{order_id} завершён.")
+    await set_order_status(order_id, "done")
+    await bump_shift_order(cb.from_user.id, order["price"] or 0)
+    await cb.message.edit_text(f"Заказ #{order_id} завершён. Спасибо!")
     await cb.answer()
     try:
-        await bot.send_message(order["passenger_id"],
-                               f"Поездка #{order_id} завершена.")
+        await bot.send_message(
+            order["passenger_id"],
+            f"Поездка #{order_id} завершена. Спасибо, что выбрал нас!\n"
+            f"Оцени водителя:",
+            reply_markup=rate_kb(order_id))
     except Exception:
         pass
+
+@dp.callback_query(F.data.startswith("rate:"))
+async def rate(cb):
+    _, oid, score = cb.data.split(":")
+    order_id = int(oid)
+    score = int(score)
+    order = await get_order(order_id)
+    if not order or order["passenger_id"] != cb.from_user.id:
+        await cb.answer("Не твой заказ", show_alert=True)
+        return
+    await rate_order(order_id, score)
+    if order["driver_id"]:
+        await add_rating(order["driver_id"], score)
+    await cb.message.edit_text(f"Спасибо! Оценка: {score}/5")
+    await cb.answer()
 
 @dp.message(F.text.in_({"Мои заказы", "Мои поездки"}))
 async def my_orders(message: Message):
@@ -573,10 +931,11 @@ async def my_orders(message: Message):
     if not rows:
         await message.answer("Пока ничего нет.")
         return
-    lines = [
-        f"#{o['id']} [{o['status']}] {o['from_addr']} → {o['to_addr']} | {o['price']} BYN"
-        for o in rows
-    ]
+    lines = []
+    for o in rows:
+        lines.append(
+            f"#{o['id']} [{o['status']}] {o['from_addr']} → {o['to_addr']} | "
+            f"{o['price']} BYN | {TARIFFS.get(o['tariff'], {}).get('title', '-')}")
     await message.answer("\n".join(lines))
 
 # ---------- АДМИНКА ----------
@@ -597,41 +956,46 @@ async def build_summary():
         new_orders = (await (await db.execute(
             "SELECT COUNT(*) FROM orders WHERE status='new'")).fetchone())[0]
         accepted = (await (await db.execute(
-            "SELECT COUNT(*) FROM orders WHERE status='accepted'")).fetchone())[0]
+            "SELECT COUNT(*) FROM orders WHERE status IN ('accepted','arrived','in_progress')")).fetchone())[0]
         done = (await (await db.execute(
             "SELECT COUNT(*) FROM orders WHERE status='done'")).fetchone())[0]
         canceled = (await (await db.execute(
             "SELECT COUNT(*) FROM orders WHERE status='canceled'")).fetchone())[0]
         revenue = (await (await db.execute(
             "SELECT COALESCE(SUM(price),0) FROM orders WHERE status='done'")).fetchone())[0]
+        avg = (await (await db.execute(
+            "SELECT COALESCE(AVG(price),0) FROM orders WHERE status='done'")).fetchone())[0]
     return (
         f"Сводка\n"
         f"Пользователей: {total_users}\n"
         f"Пассажиров: {passengers}\n"
-        f"Водителей: {drivers} (подтверждено {approved}, заявок {pending}, на линии {online})\n\n"
+        f"Водителей: {drivers} (подтв {approved}, заявок {pending}, на линии {online})\n\n"
         f"Заказов всего: {total_orders}\n"
         f"новых: {new_orders}\n"
         f"в работе: {accepted}\n"
         f"завершено: {done}\n"
         f"отменено: {canceled}\n"
-        f"Выручка: {revenue:.2f} BYN"
-    )
+        f"Выручка: {revenue:.2f} BYN\n"
+        f"Средний чек: {avg:.2f} BYN")
 
 async def build_drivers():
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute("""
-            SELECT u.id, u.name, u.is_online, u.approved,
+            SELECT u.id, u.name, u.is_online, u.approved, u.rating, u.car,
                    COUNT(o.id) AS accepted_cnt,
                    SUM(CASE WHEN o.status='done' THEN 1 ELSE 0 END) AS done_cnt,
                    SUM(CASE WHEN o.status='canceled' THEN 1 ELSE 0 END) AS cancel_cnt,
-                   COALESCE(SUM(CASE WHEN o.status='done' THEN o.price ELSE 0 END),0) AS earned
+                   COALESCE(SUM(CASE WHEN o.status='done' THEN o.price ELSE 0 END),0) AS earned,
+                   (SELECT COUNT(*) FROM shifts s WHERE s.driver_id = u.id) AS shift_cnt,
+                   (SELECT COALESCE(SUM(strftime('%s', s.ended_at) - strftime('%s', s.started_at)),0)
+                    FROM shifts s WHERE s.driver_id = u.id AND s.ended_at IS NOT NULL) AS shift_sec
             FROM users u
             LEFT JOIN orders o ON o.driver_id = u.id
             WHERE u.role='driver'
             GROUP BY u.id
             ORDER BY done_cnt DESC
-            LIMIT 20
+            LIMIT 30
         """)
         rows = await cur.fetchall()
     if not rows:
@@ -641,17 +1005,47 @@ async def build_drivers():
         status = "подтв" if r["approved"] else "заявка"
         online = "онлайн" if r["is_online"] else "оффлайн"
         lines.append(
-            f"{status} {online} {r['name']} (id {r['id']}): "
+            f"{status} {online} {r['name']} (id {r['id']}), авто: {r['car'] or '-'}, "
+            f"рейтинг {r['rating']:.2f}\n"
+            f"   смен: {r['shift_cnt']}, в сети: {fmt_dur(r['shift_sec'])}, "
             f"принял {r['accepted_cnt']}, завершил {r['done_cnt'] or 0}, "
-            f"отмен {r['cancel_cnt'] or 0}, заработал {r['earned']:.2f} BYN"
-        )
+            f"отмен {r['cancel_cnt'] or 0}, заработал {r['earned']:.2f} BYN")
+    return "\n".join(lines)
+
+async def build_shifts():
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("""
+            SELECT s.*, u.name
+            FROM shifts s
+            JOIN users u ON u.id = s.driver_id
+            ORDER BY s.id DESC
+            LIMIT 30
+        """)
+        rows = await cur.fetchall()
+    if not rows:
+        return "Смен нет."
+    lines = ["Смены (последние 30):"]
+    for s in rows:
+        dur = "-"
+        if s["started_at"] and s["ended_at"]:
+            try:
+                a = datetime.fromisoformat(s["started_at"])
+                b = datetime.fromisoformat(s["ended_at"])
+                dur = fmt_dur((b - a).total_seconds())
+            except Exception:
+                pass
+        lines.append(
+            f"#{s['id']} {s['name']} (id {s['driver_id']}): "
+            f"{fmt_dt(s['started_at'])} → {fmt_dt(s['ended_at'])}, "
+            f"{dur}, заказов {s['orders_done']}, {s['earned']:.2f} BYN")
     return "\n".join(lines)
 
 async def build_top():
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute("""
-            SELECT u.id, u.name,
+            SELECT u.id, u.name, u.rating,
                    COUNT(o.id) AS cnt,
                    SUM(CASE WHEN o.status='done' THEN 1 ELSE 0 END) AS done_cnt,
                    SUM(CASE WHEN o.status='canceled' THEN 1 ELSE 0 END) AS cancel_cnt,
@@ -668,9 +1062,9 @@ async def build_top():
     lines = ["Пассажиры:"]
     for i, r in enumerate(rows, 1):
         lines.append(
-            f"{i}. {r['name']} (id {r['id']}): всего {r['cnt']}, завершено {r['done_cnt'] or 0}, "
-            f"отмен {r['cancel_cnt'] or 0}, потратил {r['spent']:.2f} BYN"
-        )
+            f"{i}. {r['name']} (id {r['id']}), рейтинг {r['rating']:.2f}: "
+            f"всего {r['cnt']}, завершено {r['done_cnt'] or 0}, "
+            f"отмен {r['cancel_cnt'] or 0}, потратил {r['spent']:.2f} BYN")
     return "\n".join(lines)
 
 async def build_orders():
@@ -684,8 +1078,7 @@ async def build_orders():
     for o in rows:
         lines.append(
             f"#{o['id']} [{o['status']}] {o['from_addr']} → {o['to_addr']} | "
-            f"{o['price']} BYN | пасс {o['passenger_id']} | вод {o['driver_id'] or '-'}"
-        )
+            f"{o['price']} BYN | пасс {o['passenger_id']} | вод {o['driver_id'] or '-'}")
     return "\n".join(lines)
 
 @dp.message(Command("stats"))
@@ -706,6 +1099,12 @@ async def drivers_btn(message: Message):
         return
     await message.answer(await build_drivers())
 
+@dp.message(F.text == "Смены")
+async def shifts_btn(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    await message.answer(await build_shifts())
+
 @dp.message(F.text == "Пассажиры")
 async def top_btn(message: Message):
     if not is_admin(message.from_user.id):
@@ -717,6 +1116,14 @@ async def orders_btn(message: Message):
     if not is_admin(message.from_user.id):
         return
     await message.answer(await build_orders())
+
+@dp.message(Command("report"))
+async def report_cmd(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    text = (await build_summary() + "\n\n" + await build_drivers() +
+            "\n\n" + await build_shifts())
+    await message.answer(text[:4000])
 
 @dp.message(Command("user"))
 async def user_cmd(message: Message):
@@ -751,15 +1158,24 @@ async def user_cmd(message: Message):
                    COALESCE(SUM(CASE WHEN status='done' THEN price ELSE 0 END),0) AS earned
             FROM orders WHERE driver_id = ?
         """, (uid,))).fetchone()
+        shifts = await (await db.execute("""
+            SELECT COUNT(*) AS cnt,
+                   COALESCE(SUM(orders_done),0) AS done_orders,
+                   COALESCE(SUM(earned),0) AS earned
+            FROM shifts WHERE driver_id = ?
+        """, (uid,))).fetchone()
     await message.answer(
         f"{u['name']} (id {uid})\n"
         f"Роль: {u['role']}, подтверждён: {'да' if u['approved'] else 'нет'}, "
         f"на линии: {'да' if u['is_online'] else 'нет'}\n"
+        f"Рейтинг: {u['rating']:.2f} ({u['rating_count']} оценок)\n"
+        f"Авто: {u['car'] or '-'}\n\n"
         f"Как пассажир: заказов {p['cnt']}, заверш. {p['done_cnt'] or 0}, "
         f"отмен {p['cancel_cnt'] or 0}, потратил {p['spent']:.2f} BYN\n"
         f"Как водитель: принял {d['cnt']}, заверш. {d['done_cnt'] or 0}, "
-        f"отменено пассажиром {d['cancel_cnt'] or 0}, заработал {d['earned']:.2f} BYN"
-    )
+        f"отменено {d['cancel_cnt'] or 0}, заработал {d['earned']:.2f} BYN\n"
+        f"Смен: {shifts['cnt']}, заказов за смены: {shifts['done_orders']}, "
+        f"заработано: {shifts['earned']:.2f} BYN")
 
 # ---------- ВЕБ-СЕРВЕР ДЛЯ RENDER ----------
 async def health(request):
