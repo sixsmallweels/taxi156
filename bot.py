@@ -1,7 +1,6 @@
 import asyncio
 import os
 import json
-import re
 from datetime import datetime, timedelta
 
 import aiosqlite
@@ -110,7 +109,6 @@ async def init_db():
                 quiet_until TEXT,
                 blocked_until TEXT,
                 promo_active TEXT,
-                referral_code TEXT,
                 created_at TEXT
             )
         """)
@@ -126,7 +124,6 @@ async def init_db():
             "ALTER TABLE users ADD COLUMN quiet_until TEXT",
             "ALTER TABLE users ADD COLUMN blocked_until TEXT",
             "ALTER TABLE users ADD COLUMN promo_active TEXT",
-            "ALTER TABLE users ADD COLUMN referral_code TEXT",
         ]:
             try:
                 await db.execute(ddl)
@@ -530,8 +527,15 @@ async def get_saved_addresses(uid):
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute(
-            "SELECT * FROM saved_addresses WHERE user_id = ? ORDER BY id ASC LIMIT 5", (uid,))
+            "SELECT * FROM saved_addresses WHERE user_id = ? ORDER BY id ASC LIMIT 8", (uid,))
         return await cur.fetchall()
+
+async def get_saved_address(uid, addr_id):
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM saved_addresses WHERE id = ? AND user_id = ?", (addr_id, uid))
+        return await cur.fetchone()
 
 async def delete_saved_address(uid, addr_id):
     async with aiosqlite.connect(DB_PATH) as db:
@@ -636,8 +640,8 @@ location_kb = ReplyKeyboardMarkup(
     keyboard=[[KeyboardButton(text="📍 Отправить геопозицию", request_location=True)]],
     resize_keyboard=True)
 
-skip_kb = ReplyKeyboardMarkup(
-    keyboard=[[KeyboardButton(text="⏭ Пропустить")]],
+now_kb = ReplyKeyboardMarkup(
+    keyboard=[[KeyboardButton(text="⏱ Сейчас")]],
     resize_keyboard=True)
 
 confirm_kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -701,10 +705,16 @@ def repeat_kb(order_id):
         [InlineKeyboardButton(text="🔁 Повторить последний заказ", callback_data=f"repeat:{order_id}")],
     ])
 
-def saved_addr_kb(rows, prefix):
+def saved_addr_pick_kb(rows, prefix):
     buttons = []
     for r in rows:
         buttons.append([InlineKeyboardButton(text=f"📍 {r['title']}", callback_data=f"{prefix}:{r['id']}")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None
+
+def saved_addr_manage_kb(rows):
+    buttons = []
+    for r in rows:
+        buttons.append([InlineKeyboardButton(text=f"🗑 {r['title']}", callback_data=f"deladdr:{r['id']}")])
     return InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None
 
 # ---------- СОСТОЯНИЯ ----------
@@ -712,7 +722,6 @@ class OrderFlow(StatesGroup):
     from_addr = State()
     to_addr = State()
     when_choice = State()
-    when_input = State()
     comment = State()
     confirm = State()
 
@@ -969,23 +978,45 @@ async def profile(message: Message):
 
 # ---------- ЗНАКОМЫЕ ДОРОГИ ----------
 @dp.message(F.text == "🛣 Знакомые дороги")
-async def saved_addresses_btn(message: Message, state: FSMContext):
+async def saved_addresses_btn(message: Message):
     u = await get_user(message.from_user.id)
     if not u or u["role"] != "passenger":
         await message.answer("Только для пассажиров.")
         return
     rows = await get_saved_addresses(message.from_user.id)
+    if not rows:
+        await message.answer(
+            "🛣 Знакомые дороги\n\n"
+            "Пока нет сохранённых адресов.\n"
+            "Добавь: /add_address",
+            reply_markup=passenger_kb)
+        return
     text = "🛣 Знакомые дороги\n\n"
-    if rows:
-        for r in rows:
-            text += f"• {r['title']}: {r['address']}\n"
+    for r in rows:
+        text += f"• <b>{r['title']}</b> — {r['address']}\n"
+    text += "\nДобавить: /add_address\nУдалить: нажми на кнопку ниже"
+    await message.answer(text, reply_markup=saved_addr_manage_kb(rows))
+
+@dp.callback_query(F.data.startswith("deladdr:"))
+async def del_addr_cb(cb):
+    addr_id = int(cb.data.split(":")[1])
+    await delete_saved_address(cb.from_user.id, addr_id)
+    rows = await get_saved_addresses(cb.from_user.id)
+    if not rows:
+        await cb.message.edit_text("🗑 Адрес удалён. Список пуст.")
     else:
-        text += "Пока нет сохранённых адресов.\n"
-    text += "\nДобавить: /add_address\nУдалить: /del_address <id>"
-    await message.answer(text)
+        text = "🛣 Знакомые дороги\n\n"
+        for r in rows:
+            text += f"• <b>{r['title']}</b> — {r['address']}\n"
+        await cb.message.edit_text(text, reply_markup=saved_addr_manage_kb(rows))
+    await cb.answer("Удалено")
 
 @dp.message(Command("add_address"))
 async def add_address_cmd(message: Message, state: FSMContext):
+    u = await get_user(message.from_user.id)
+    if not u or u["role"] != "passenger":
+        await message.answer("Только для пассажиров.")
+        return
     await state.set_state(SavedAddressFlow.title)
     await message.answer("🛣 Название адреса (например, Дом или Работа).")
 
@@ -993,7 +1024,8 @@ async def add_address_cmd(message: Message, state: FSMContext):
 async def add_address_title(message: Message, state: FSMContext):
     await state.update_data(title=message.text.strip())
     await state.set_state(SavedAddressFlow.address)
-    await message.answer("Адрес (город, улица, дом) или геопозиция.")
+    await message.answer("Адрес (город, улица, дом) или отправь геопозицию.",
+                         reply_markup=location_kb)
 
 @dp.message(SavedAddressFlow.address, F.content_type == ContentType.LOCATION)
 async def add_address_geo(message: Message, state: FSMContext):
@@ -1017,20 +1049,6 @@ async def add_address_text(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(f"✅ Сохранено: {data['title']} — {full}",
                          reply_markup=passenger_kb)
-
-@dp.message(Command("del_address"))
-async def del_address_cmd(message: Message):
-    parts = message.text.split()
-    if len(parts) < 2:
-        await message.answer("Формат: /del_address <id>")
-        return
-    try:
-        addr_id = int(parts[1])
-    except ValueError:
-        await message.answer("ID должен быть числом.")
-        return
-    await delete_saved_address(message.from_user.id, addr_id)
-    await message.answer("✅ Удалено.")
 
 # ---------- ПРОМОКОД ----------
 @dp.message(Command("promo"))
@@ -1073,14 +1091,52 @@ async def start_order(message: Message, state: FSMContext):
             reply_markup=repeat_kb(last["id"]))
         return
     await state.set_state(OrderFlow.from_addr)
+    saved = await get_saved_addresses(message.from_user.id)
+    kb = saved_addr_pick_kb(saved, "pickfrom") if saved else None
     await message.answer(
         "📍 Откуда едем?\n\n"
         "Если в Слуцке — просто улица и дом.\n"
         "Пример: <b>ул. Ленина, 10</b>\n\n"
         "Если другой город — напиши город первым.\n"
         "Пример: <b>Солигорск, ул. Мира, 5</b>\n\n"
-        "Или выбери из знакомых дорог.",
+        "Или выбери из знакомых дорог / отправь геопозицию.",
         reply_markup=location_kb)
+    if kb:
+        await message.answer("Или выбери сохранённый адрес:", reply_markup=kb)
+
+@dp.callback_query(F.data.startswith("pickfrom:"))
+async def pick_from(cb, state: FSMContext):
+    addr_id = int(cb.data.split(":")[1])
+    r = await get_saved_address(cb.from_user.id, addr_id)
+    if not r:
+        await cb.answer()
+        return
+    await state.update_data(from_addr=r["address"], from_lat=r["lat"], from_lon=r["lon"])
+    await state.set_state(OrderFlow.to_addr)
+    await cb.message.edit_text(f"📍 Откуда: {r['address']}\n\nКуда едем?")
+    saved = await get_saved_addresses(cb.from_user.id)
+    kb = saved_addr_pick_kb(saved, "pickto") if saved else None
+    if kb:
+        await cb.message.answer("Или выбери сохранённый адрес:", reply_markup=kb)
+    await cb.answer()
+
+@dp.callback_query(F.data.startswith("pickto:"))
+async def pick_to(cb, state: FSMContext):
+    addr_id = int(cb.data.split(":")[1])
+    r = await get_saved_address(cb.from_user.id, addr_id)
+    if not r:
+        await cb.answer()
+        return
+    await state.update_data(to_addr=r["address"], to_lat=r["lat"], to_lon=r["lon"])
+    await state.set_state(OrderFlow.when_choice)
+    await cb.message.edit_text(f"📍 Куда: {r['address']}")
+    await cb.message.answer(
+        "🕰 Когда подать машину?\n"
+        "Напиши дату и время в формате <b>ДД.ММ.ГГГГ ЧЧ:ММ</b>.\n"
+        "Например: <b>25.12.2024 14:30</b>\n"
+        "Или напиши «сейчас».",
+        reply_markup=now_kb)
+    await cb.answer()
 
 @dp.callback_query(F.data.startswith("repeat:"))
 async def repeat_order(cb, state: FSMContext):
@@ -1102,8 +1158,7 @@ async def repeat_order(cb, state: FSMContext):
         "Напиши дату и время в формате <b>ДД.ММ.ГГГГ ЧЧ:ММ</b>.\n"
         "Например: <b>25.12.2024 14:30</b>\n"
         "Или напиши «сейчас».",
-        reply_markup=ReplyKeyboardMarkup(
-            keyboard=[[KeyboardButton(text="⏱ Сейчас")]], resize_keyboard=True))
+        reply_markup=now_kb)
     await cb.answer()
 
 @dp.message(OrderFlow.from_addr, F.content_type == ContentType.LOCATION)
@@ -1112,7 +1167,11 @@ async def from_geo(message: Message, state: FSMContext):
     addr = await reverse_geocode(lat, lon)
     await state.update_data(from_addr=addr, from_lat=lat, from_lon=lon)
     await state.set_state(OrderFlow.to_addr)
+    saved = await get_saved_addresses(message.from_user.id)
+    kb = saved_addr_pick_kb(saved, "pickto") if saved else None
     await message.answer(f"📍 Откуда: {addr}\n\nКуда едем?", reply_markup=location_kb)
+    if kb:
+        await message.answer("Или выбери сохранённый адрес:", reply_markup=kb)
 
 @dp.message(OrderFlow.from_addr)
 async def from_text(message: Message, state: FSMContext):
@@ -1128,7 +1187,11 @@ async def from_text(message: Message, state: FSMContext):
     await state.update_data(from_addr=full, from_lat=lat, from_lon=lon)
     await state.set_state(OrderFlow.to_addr)
     hint = "" if in_default else "\n🏙 Это вне Слуцка — поездка по загородному тарифу."
+    saved = await get_saved_addresses(message.from_user.id)
+    kb = saved_addr_pick_kb(saved, "pickto") if saved else None
     await message.answer(f"📍 Откуда: {full}{hint}\n\nКуда едем?", reply_markup=location_kb)
+    if kb:
+        await message.answer("Или выбери сохранённый адрес:", reply_markup=kb)
 
 @dp.message(OrderFlow.to_addr, F.content_type == ContentType.LOCATION)
 async def to_geo(message: Message, state: FSMContext):
@@ -1141,8 +1204,7 @@ async def to_geo(message: Message, state: FSMContext):
         "Напиши дату и время в формате <b>ДД.ММ.ГГГГ ЧЧ:ММ</b>.\n"
         "Например: <b>25.12.2024 14:30</b>\n"
         "Или напиши «сейчас».",
-        reply_markup=ReplyKeyboardMarkup(
-            keyboard=[[KeyboardButton(text="⏱ Сейчас")]], resize_keyboard=True))
+        reply_markup=now_kb)
 
 @dp.message(OrderFlow.to_addr)
 async def to_text(message: Message, state: FSMContext):
@@ -1162,8 +1224,7 @@ async def to_text(message: Message, state: FSMContext):
         "Напиши дату и время в формате <b>ДД.ММ.ГГГГ ЧЧ:ММ</b>.\n"
         "Например: <b>25.12.2024 14:30</b>\n"
         "Или напиши «сейчас».",
-        reply_markup=ReplyKeyboardMarkup(
-            keyboard=[[KeyboardButton(text="⏱ Сейчас")]], resize_keyboard=True))
+        reply_markup=now_kb)
 
 @dp.message(OrderFlow.when_choice, F.text == "⏱ Сейчас")
 async def when_now(message: Message, state: FSMContext):
@@ -1298,7 +1359,6 @@ async def order_timeout_loop():
             rows = await pending_new_orders()
             now = datetime.utcnow()
             for o in rows:
-                base = o["created_at"]
                 if o["scheduled_at"]:
                     try:
                         sched = datetime.fromisoformat(o["scheduled_at"])
@@ -1306,7 +1366,9 @@ async def order_timeout_loop():
                             continue
                         base = sched.isoformat()
                     except Exception:
-                        pass
+                        base = o["created_at"]
+                else:
+                    base = o["created_at"]
                 created = datetime.fromisoformat(base)
                 if now - created > timedelta(seconds=ORDER_TIMEOUT_SEC):
                     await broadcast_order(o["id"])
@@ -1760,12 +1822,11 @@ async def report_loop():
         await asyncio.sleep(300)
 
 async def mini_report_loop():
-    """Автоматический мини-график админу раз в 12 часов (в 00:05 и 12:05 UTC)."""
     while True:
         try:
             now = datetime.utcnow()
             if now.minute == 5 and now.hour in (0, 12) and ADMIN_ID:
-                start, end = period_bounds(now)
+                start, _ = period_bounds(now)
                 prev_start = start - timedelta(hours=12)
                 await save_report(prev_start, start)
                 text, _ = await build_period_report(prev_start, start)
