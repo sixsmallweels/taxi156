@@ -46,15 +46,11 @@ bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTM
 dp = Dispatcher(storage=MemoryStorage())
 geolocator = Nominatim(user_agent="taxi-pro-bot")
 
-STATUS_EMOJI = {
-    "new": "🆕", "accepted": "🚗", "arrived": "📍",
-    "in_progress": "▶️", "done": "🏁", "canceled": "❌",
-}
-STATUS_TITLE = {
-    "new": "Ожидает водителя", "accepted": "Водитель в пути",
-    "arrived": "Водитель на месте", "in_progress": "В пути",
-    "done": "Завершён", "canceled": "Отменён",
-}
+STATUS_EMOJI = {"new": "🆕", "accepted": "🚗", "arrived": "📍",
+                "in_progress": "▶️", "done": "🏁", "canceled": "❌"}
+STATUS_TITLE = {"new": "Ищем водителя", "accepted": "Водитель едет",
+                "arrived": "Водитель на месте", "in_progress": "В пути",
+                "done": "Завершён", "canceled": "Отменён"}
 
 def is_admin(uid: int) -> bool:
     return ADMIN_ID != 0 and uid == ADMIN_ID
@@ -302,7 +298,8 @@ async def get_pending_drivers():
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute(
-            "SELECT * FROM users WHERE role='driver' AND approved=0 AND profile_filled=1")
+            "SELECT * FROM users WHERE role='driver' AND approved=0 "
+            "AND (profile_filled=1 OR (name!='' AND phone!='' AND car!=''))")
         return await cur.fetchall()
 
 async def get_online_drivers():
@@ -927,8 +924,16 @@ async def approve_driver(cb):
         return
     uid = int(cb.data.split(":")[1])
     u = await get_user(uid)
-    if not u or not u["profile_filled"]:
-        await cb.answer("Анкета не заполнена.", show_alert=True)
+    if not u:
+        await cb.answer("Пользователь не найден.", show_alert=True)
+        return
+    filled = bool(u["name"] and u["phone"] and u["car"])
+    if filled and not u["profile_filled"]:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("UPDATE users SET profile_filled = 1 WHERE id = ?", (uid,))
+            await db.commit()
+    if not filled:
+        await cb.answer("Анкета не заполнена: нет имени, телефона или авто.", show_alert=True)
         return
     await set_approved(uid, 1)
     await cb.message.edit_text(f"✅ Водитель {uid} подтверждён.")
@@ -1355,7 +1360,7 @@ async def broadcast_order(order_id):
             pass
     await update_notified(order_id, notified)
 
-# ---------- АВТО-ПЕРЕДАЧА ЗАКАЗА (25 СЕКУНД) ----------
+# ---------- АВТО-ПЕРЕДАЧА ЗАКАЗА ----------
 async def order_timeout_loop():
     while True:
         try:
