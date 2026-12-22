@@ -550,12 +550,15 @@ async def get_promo(code):
         cur = await db.execute("SELECT * FROM promos WHERE code = ?", (code,))
         return await cur.fetchone()
 
-# ---------- ГЕО ----------
+# ---------- ГЕО (ИСПРАВЛЕНО) ----------
 def _looks_like_other_city(addr: str) -> bool:
     parts = [p.strip() for p in addr.split(",") if p.strip()]
     if len(parts) < 2:
         return False
     first = parts[0].lower()
+    # если первое слово — Слуцк, это не другой город
+    if first.startswith(CITY_NAME.lower()):
+        return False
     street_types = ("ул", "улица", "пр", "проспект", "пер", "переулок",
                     "пл", "площадь", "д", "дом", "мкр", "микрорайон",
                     "бульвар", "шоссе")
@@ -568,6 +571,7 @@ def _in_slutsk(address: str) -> bool:
 
 async def geocode_text(addr: str):
     other_city = _looks_like_other_city(addr)
+    already_slutsk = CITY_NAME.lower() in addr.lower()
 
     def _sync():
         try:
@@ -576,7 +580,8 @@ async def geocode_text(addr: str):
                 if loc:
                     return (loc.latitude, loc.longitude, loc.address, False)
                 return None
-            loc = geolocator.geocode(f"{addr}, {DEFAULT_CITY}", timeout=10, addressdetails=True)
+            query = addr if already_slutsk else f"{addr}, {DEFAULT_CITY}"
+            loc = geolocator.geocode(query, timeout=10, addressdetails=True)
             if loc:
                 return (loc.latitude, loc.longitude, loc.address, True)
             return None
@@ -1041,7 +1046,10 @@ async def add_address_geo(message: Message, state: FSMContext):
 async def add_address_text(message: Message, state: FSMContext):
     g = await geocode_text(message.text)
     if not g:
-        await message.answer("❌ Не нашёл адрес. Уточни: город, улица, дом.")
+        await message.answer(
+            "❌ Не нашёл адрес.\n"
+            "Уточни: город, улица, дом.\n"
+            "Пример: <b>Слуцк, ул. Ленина, 10</b>")
         return
     lat, lon, full, _ = g
     data = await state.get_data()
@@ -1178,7 +1186,7 @@ async def from_text(message: Message, state: FSMContext):
     g = await geocode_text(message.text)
     if not g:
         await message.answer(
-            "❌ Не нашёл адрес в Слуцке.\n"
+            "❌ Не нашёл адрес.\n"
             "Проверь улицу и дом (пример: <b>ул. Ленина, 10</b>).\n\n"
             "Если это <b>другой город</b> — напиши город первым:\n"
             "Пример: <b>Солигорск, ул. Мира, 5</b>.")
@@ -1211,7 +1219,7 @@ async def to_text(message: Message, state: FSMContext):
     g = await geocode_text(message.text)
     if not g:
         await message.answer(
-            "❌ Не нашёл адрес в Слуцке.\n"
+            "❌ Не нашёл адрес.\n"
             "Проверь улицу и дом (пример: <b>ул. 14 Партизан, 5</b>).\n\n"
             "Если это <b>другой город</b> — напиши город первым:\n"
             "Пример: <b>Солигорск, ул. Мира, 5</b>.")
