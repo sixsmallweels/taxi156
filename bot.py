@@ -232,14 +232,16 @@ async def get_user(uid):
 
 async def ensure_user(uid, name, username=None):
     async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("SELECT id FROM users WHERE id = ?", (uid,))
-        if not await cur.fetchone():
+        cur = await db.execute("SELECT id, role FROM users WHERE id = ?", (uid,))
+        row = await cur.fetchone()
+        if not row:
             await db.execute(
-                "INSERT INTO users (id, name, username, created_at) VALUES (?, ?, ?, ?)",
+                "INSERT INTO users (id, name, username, role, created_at) VALUES (?, ?, ?, 'passenger', ?)",
                 (uid, name, username, now_iso()))
         else:
-            await db.execute("UPDATE users SET name = ?, username = ? WHERE id = ?",
-                             (name, username, uid))
+            role = row[1] or "passenger"
+            await db.execute("UPDATE users SET name = ?, username = ?, role = ? WHERE id = ?",
+                             (name, username, role, uid))
         await db.commit()
 
 async def set_role(uid, role):
@@ -550,13 +552,12 @@ async def get_promo(code):
         cur = await db.execute("SELECT * FROM promos WHERE code = ?", (code,))
         return await cur.fetchone()
 
-# ---------- ГЕО (ИСПРАВЛЕНО) ----------
+# ---------- ГЕО ----------
 def _looks_like_other_city(addr: str) -> bool:
     parts = [p.strip() for p in addr.split(",") if p.strip()]
     if len(parts) < 2:
         return False
     first = parts[0].lower()
-    # если первое слово — Слуцк, это не другой город
     if first.startswith(CITY_NAME.lower()):
         return False
     street_types = ("ул", "улица", "пр", "проспект", "пер", "переулок",
@@ -818,7 +819,16 @@ async def start(message: Message):
     if is_admin(message.from_user.id):
         await message.answer("👑 Админ-панель.", reply_markup=admin_kb)
         return
-    await message.answer("Кто ты?", reply_markup=role_kb)
+    u = await get_user(message.from_user.id)
+    if u and u["role"] == "driver" and u["profile_filled"]:
+        await message.answer("🚗 Меню водителя.", reply_markup=driver_kb)
+        return
+    if u and u["role"] == "driver" and not u["profile_filled"]:
+        # водитель, но анкета не заполнена — продолжим анкету
+        await message.answer("📝 Анкета водителя\n\n1/3. Как тебя зовут?")
+        return
+    # по умолчанию — пассажир
+    await message.answer("🚕 Меню пассажира.", reply_markup=passenger_kb)
 
 @dp.message(Command("role"))
 async def change_role(message: Message):
@@ -827,11 +837,7 @@ async def change_role(message: Message):
 @dp.message(F.text == "👤 Я пассажир")
 async def choose_passenger(message: Message):
     await set_role(message.from_user.id, "passenger")
-    await message.answer(
-        "✅ Роль: пассажир.\n"
-        "Заказать такси — кнопка ниже.\n"
-        "Профиль по желанию: /profile.",
-        reply_markup=passenger_kb)
+    await message.answer("🚕 Меню пассажира.", reply_markup=passenger_kb)
 
 @dp.message(F.text == "🚗 Я водитель")
 async def choose_driver(message: Message, state: FSMContext):
@@ -839,7 +845,7 @@ async def choose_driver(message: Message, state: FSMContext):
     await set_role(message.from_user.id, "driver")
     if u and u["profile_filled"]:
         await message.answer(
-            "✅ Ты уже водитель, анкета заполнена.\n"
+            "✅ Ты водитель, анкета заполнена.\n"
             "Изменить: /edit_profile",
             reply_markup=driver_kb)
         return
@@ -1080,8 +1086,7 @@ async def promo_code_input(message: Message, state: FSMContext):
 async def start_order(message: Message, state: FSMContext):
     u = await get_user(message.from_user.id)
     if not u or u["role"] != "passenger":
-        await message.answer("Сначала выбери роль пассажира: /role")
-        return
+        await set_role(message.from_user.id, "passenger")
     if await is_blocked(message.from_user.id):
         await message.answer("⛔ Слишком много отмен. Попробуй позже.")
         return
@@ -1090,13 +1095,6 @@ async def start_order(message: Message, state: FSMContext):
         await message.answer(
             format_order_card(active, "пассажир") + "\n\n⚠️ Уже есть активный заказ.",
             reply_markup=cancel_kb(active["id"]))
-        return
-    last = await last_passenger_order(message.from_user.id)
-    if last:
-        await message.answer(
-            f"🔁 Повторить последний заказ?\n\n"
-            f"#{last['id']} {last['from_addr']} → {last['to_addr']} • {last['price']} BYN",
-            reply_markup=repeat_kb(last["id"]))
         return
     await state.set_state(OrderFlow.from_addr)
     saved = await get_saved_addresses(message.from_user.id)
@@ -1330,7 +1328,6 @@ async def confirm_order(cb, state: FSMContext):
         f"✅ Заказ #{order_id} создан. Ищу водителя...",
         reply_markup=cancel_kb(order_id))
     await cb.answer()
-    await bot.send_message(cb.from_user.id, "Меню:", reply_markup=passenger_kb)
     await broadcast_order(order_id)
 
 async def broadcast_order(order_id):
