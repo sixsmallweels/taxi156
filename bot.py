@@ -26,11 +26,13 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 DB_PATH = "taxi.db"
 
 DEFAULT_CITY = "Слуцк, Беларусь"
-BASE_FARE = 3.0
-PER_KM = 0.7
-NIGHT_MULT = 1.3
-NIGHT_START = 23
-NIGHT_END = 6
+CITY_NAME = "Слуцк"
+
+CITY_BASE = 5.0
+CITY_PER_KM = 2.0
+OUT_BASE = 6.0
+OUT_PER_KM = 2.5
+
 ORDER_TIMEOUT_SEC = 25
 
 if not BOT_TOKEN:
@@ -60,10 +62,6 @@ def fmt_dur(sec):
     sec = int(sec)
     h, m = divmod(sec // 60, 60)
     return f"{h}ч {m}м" if h else f"{m}м"
-
-def is_night(dt=None):
-    dt = dt or datetime.utcnow()
-    return dt.hour >= NIGHT_START or dt.hour < NIGHT_END
 
 def period_bounds(dt=None):
     dt = dt or datetime.utcnow()
@@ -243,7 +241,8 @@ async def add_rating(uid, score: int):
 async def get_pending_drivers():
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        cur = await db.execute("SELECT * FROM users WHERE role='driver' AND approved=0")
+        cur = await db.execute(
+            "SELECT * FROM users WHERE role='driver' AND approved=0 AND profile_filled=1")
         return await cur.fetchall()
 
 async def get_online_drivers():
@@ -293,11 +292,12 @@ async def bump_shift_order(driver_id, price):
         row = await cur.fetchone()
         if not row:
             return None
+        new_count = (row["orders_done"] or 0) + 1
         await db.execute(
-            "UPDATE shifts SET orders_done = orders_done + 1, earned = earned + ? WHERE id = ?",
-            (price, row["id"]))
+            "UPDATE shifts SET orders_done = ?, earned = earned + ? WHERE id = ?",
+            (new_count, price, row["id"]))
         await db.commit()
-        return (row["orders_done"] or 0) + 1
+        return new_count
 
 # ---------- ЗАКАЗЫ ----------
 async def create_order(data):
@@ -411,30 +411,30 @@ async def update_notified(order_id, notified):
                          (json.dumps(notified), order_id))
         await db.commit()
 
-# ---------- ГЕО (Слуцк по умолчанию, другой город — явно) ----------
+async def pending_new_orders():
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM orders WHERE status='new' ORDER BY id ASC")
+        return await cur.fetchall()
+
+# ---------- ГЕО ----------
 def _looks_like_other_city(addr: str) -> bool:
-    """Если в строке явно указан город (есть запятая и первое слово — не тип улицы),
-    считаем, что это другой город/посёлок."""
     parts = [p.strip() for p in addr.split(",") if p.strip()]
     if len(parts) < 2:
         return False
     first = parts[0].lower()
-    # если первое слово похоже на тип улицы — это не город
     street_types = ("ул", "улица", "пр", "проспект", "пер", "переулок",
-                    "пл", "площадь", "д", "дом", "мкр", "микрорайон", "бульвар", "шоссе")
-    if any(first.startswith(t) for t in street_types):
+                    "пл", "площадь", "д", "дом", "мкр", "микрорайон",
+                    "бульвар", "шоссе")
+    return not any(first.startswith(t) for t in street_types)
+
+def _in_slutsk(address: str) -> bool:
+    if not address:
         return False
-    return True
+    return CITY_NAME.lower() in address.lower()
 
 async def geocode_text(addr: str):
-    """
-    Возвращает (lat, lon, full_address, in_default_city) или None.
-    Логика:
-      - Если в строке явно указан другой город (есть запятая, первое слово — не улица):
-        ищем как есть, без привязки к Слуцку.
-      - Иначе ищем строго в Слуцке: f"{addr}, Слуцк, Беларусь".
-        Если не нашли в Слуцке — возвращаем None, чтобы бот попросил уточнить город.
-    """
     other_city = _looks_like_other_city(addr)
 
     def _sync():
@@ -444,7 +444,6 @@ async def geocode_text(addr: str):
                 if loc:
                     return (loc.latitude, loc.longitude, loc.address, False)
                 return None
-            # строго Слуцк
             loc = geolocator.geocode(f"{addr}, {DEFAULT_CITY}", timeout=10, addressdetails=True)
             if loc:
                 return (loc.latitude, loc.longitude, loc.address, True)
@@ -463,11 +462,15 @@ async def reverse_geocode(lat, lon):
             return f"{lat:.5f}, {lon:.5f}"
     return await asyncio.to_thread(_sync)
 
-def calc_price(a, b, night=False):
+def is_out_of_town(from_addr: str, to_addr: str) -> bool:
+    return not (_in_slutsk(from_addr) and _in_slutsk(to_addr))
+
+def calc_price(a, b, from_addr="", to_addr=""):
     dist = round(geodesic(a, b).kilometers, 2)
-    price = round(BASE_FARE + PER_KM * dist, 2)
-    if night:
-        price = round(price * NIGHT_MULT, 2)
+    if is_out_of_town(from_addr, to_addr):
+        price = round(OUT_BASE + OUT_PER_KM * dist, 2)
+    else:
+        price = round(CITY_BASE + CITY_PER_KM * dist, 2)
     return dist, price
 
 def map_url(lat, lon):
@@ -610,7 +613,14 @@ async def choose_passenger(message: Message):
 
 @dp.message(F.text == "🚗 Я водитель")
 async def choose_driver(message: Message, state: FSMContext):
+    u = await get_user(message.from_user.id)
     await set_role(message.from_user.id, "driver")
+    if u and u["profile_filled"]:
+        await message.answer(
+            "Ты уже водитель. Анкета заполнена.\n"
+            "Изменить: /edit_profile",
+            reply_markup=driver_kb)
+        return
     await state.set_state(DriverProfile.name)
     await message.answer("Анкета водителя.\n\n1/3. Как тебя зовут?")
 
@@ -689,6 +699,10 @@ async def approve_driver(cb):
         await cb.answer()
         return
     uid = int(cb.data.split(":")[1])
+    u = await get_user(uid)
+    if not u or not u["profile_filled"]:
+        await cb.answer("Анкета не заполнена.", show_alert=True)
+        return
     await set_approved(uid, 1)
     await cb.message.edit_text(f"✅ Водитель {uid} подтверждён.")
     await cb.answer("Подтверждён")
@@ -769,6 +783,10 @@ async def start_order(message: Message, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("repeat:"))
 async def repeat_order(cb, state: FSMContext):
+    active = await active_passenger_order(cb.from_user.id)
+    if active:
+        await cb.answer("У тебя уже есть активный заказ.", show_alert=True)
+        return
     order_id = int(cb.data.split(":")[1])
     order = await get_order(order_id)
     if not order:
@@ -802,7 +820,7 @@ async def from_text(message: Message, state: FSMContext):
     lat, lon, full, in_default = g
     await state.update_data(from_addr=full, from_lat=lat, from_lon=lon)
     await state.set_state(OrderFlow.to_addr)
-    hint = "" if in_default else "\n🏙 Это вне Слуцка — проверь, что адрес верный."
+    hint = "" if in_default else "\n🏙 Это вне Слуцка — поездка будет по загородному тарифу."
     await message.answer(f"📍 Откуда: {full}{hint}\n\nКуда едем?", reply_markup=location_kb)
 
 @dp.message(OrderFlow.to_addr, F.content_type == ContentType.LOCATION)
@@ -839,23 +857,30 @@ async def choose_when(cb, state: FSMContext):
 async def got_comment(message: Message, state: FSMContext):
     comment = "" if message.text.strip() == "-" else message.text.strip()
     data = await state.get_data()
-    night = is_night()
-    dist, price = calc_price((data["from_lat"], data["from_lon"]),
-                             (data["to_lat"], data["to_lon"]), night=night)
+    dist, price = calc_price(
+        (data["from_lat"], data["from_lon"]),
+        (data["to_lat"], data["to_lon"]),
+        from_addr=data["from_addr"], to_addr=data["to_addr"])
+    out = is_out_of_town(data["from_addr"], data["to_addr"])
     scheduled = None
-    if data.get("when") not in (None, "now"):
-        scheduled = (datetime.utcnow() + timedelta(minutes=int(data["when"]))).isoformat()
+    when_val = data.get("when")
+    if when_val not in (None, "now"):
+        try:
+            scheduled = (datetime.utcnow() + timedelta(minutes=int(when_val))).isoformat()
+        except Exception:
+            scheduled = None
     await state.update_data(distance_km=dist, price=price, comment=comment,
                             scheduled_at=scheduled)
     await state.set_state(OrderFlow.confirm)
-    when_txt = "Сейчас" if data.get("when") == "now" else f"Через {data.get('when')} мин"
-    night_txt = "\n🌙 Ночной тариф: +30%" if night else ""
+    when_txt = "Сейчас" if when_val in (None, "now") else f"Через {when_val} мин"
+    tariff_txt = "🏙 По городу (5 + 2/км)" if not out else "🛣 Загородный (6 + 2.5/км)"
     await message.answer(
         f"🧾 Проверь заказ:\n\n"
         f"📍 Откуда: {data['from_addr']}\n📍 Куда: {data['to_addr']}\n"
         f"⏱ Когда: {when_txt}\n"
         f"💵 Оплата: наличные\n"
-        f"📏 Расстояние: {dist} км\n💰 Цена: {price} BYN{night_txt}\n"
+        f"🧮 Тариф: {tariff_txt}\n"
+        f"📏 Расстояние: {dist} км\n💰 Цена: {price} BYN\n"
         f"💬 Комментарий: {comment or '-'}\n\nПодтверждаешь?",
         reply_markup=confirm_kb)
 
@@ -915,14 +940,18 @@ async def broadcast_order(order_id):
 async def order_timeout_loop():
     while True:
         try:
-            async with aiosqlite.connect(DB_PATH) as db:
-                db.row_factory = aiosqlite.Row
-                cur = await db.execute(
-                    "SELECT * FROM orders WHERE status='new' ORDER BY id ASC")
-                rows = await cur.fetchall()
+            rows = await pending_new_orders()
+            now = datetime.utcnow()
             for o in rows:
-                created = datetime.fromisoformat(o["created_at"])
-                if datetime.utcnow() - created > timedelta(seconds=ORDER_TIMEOUT_SEC):
+                base = o["created_at"]
+                if o["scheduled_at"]:
+                    try:
+                        sched = datetime.fromisoformat(o["scheduled_at"])
+                        base = sched.isoformat()
+                    except Exception:
+                        pass
+                created = datetime.fromisoformat(base)
+                if now - created > timedelta(seconds=ORDER_TIMEOUT_SEC):
                     await broadcast_order(o["id"])
         except Exception as e:
             print("order_timeout_loop error:", e)
@@ -936,20 +965,21 @@ async def cancel_passenger_order(cb):
     if not order or order["passenger_id"] != cb.from_user.id:
         await cb.answer("Это не твой заказ.", show_alert=True)
         return
-    if order["status"] == "new":
-        ok, _ = await cancel_order(order_id, passenger_id=cb.from_user.id, by="passenger")
-        if ok:
-            await cb.message.edit_text(f"❌ Заказ #{order_id} отменён.")
-            await cb.answer("Отменено")
-            for d in await get_online_drivers():
-                try:
-                    await bot.send_message(d["id"], f"❌ Заказ #{order_id} отменён.")
-                except Exception:
-                    pass
-        else:
-            await cb.answer("Нельзя отменить.", show_alert=True)
+    if order["status"] != "new":
+        await cb.answer("Водитель уже принял. Отмена через поддержку.", show_alert=True)
         return
-    await cb.answer("Водитель уже принял. Отмена через поддержку.", show_alert=True)
+    ok, _ = await cancel_order(order_id, passenger_id=cb.from_user.id, by="passenger")
+    if not ok:
+        await cb.answer("Нельзя отменить.", show_alert=True)
+        return
+    await cb.message.edit_text(f"❌ Заказ #{order_id} отменён.")
+    await cb.answer("Отменено")
+    notified = json.loads(order["notified_drivers"] or "[]")
+    for did in notified:
+        try:
+            await bot.send_message(did, f"❌ Заказ #{order_id} отменён.")
+        except Exception:
+            pass
 
 @dp.callback_query(F.data.startswith("map:"))
 async def show_map(cb):
@@ -977,6 +1007,9 @@ async def go_online(message: Message):
     await set_online(message.from_user.id, True)
     await open_shift(message.from_user.id)
     await message.answer("🟢 Ты на линии.")
+    # разослать висящие новые заказы, которые этот водитель ещё не получал
+    for o in await pending_new_orders():
+        await broadcast_order(o["id"])
 
 @dp.message(F.text == "🔴 Уйти с линии")
 async def go_offline(message: Message):
@@ -1118,9 +1151,10 @@ async def my_orders(message: Message):
         return
     lines = []
     for o in rows:
+        role_txt = "пасс" if o["passenger_id"] == message.from_user.id else "вод"
         lines.append(
             f"#{o['id']} [{o['status']}] {o['from_addr']} → {o['to_addr']} | "
-            f"{o['price']} BYN")
+            f"{o['price']} BYN | {role_txt}")
     await message.answer("\n".join(lines))
 
 # ---------- ОТЧЁТЫ 12ч ----------
@@ -1250,6 +1284,8 @@ async def archive_btn(message: Message):
     await send_archive_page(message, rows, 0)
 
 async def send_archive_page(target, rows, page):
+    if page < 0 or page >= len(rows):
+        return
     r = rows[page]
     text = await format_saved_report(r)
     kb = archive_nav_kb(rows, page)
@@ -1266,10 +1302,11 @@ async def archive_page_cb(cb):
         return
     page = int(cb.data.split(":")[1])
     rows = await get_reports_list()
-    if not rows or page < 0 or page >= len(rows):
-        await cb.answer()
+    if not rows:
+        await cb.answer("Архив пуст.", show_alert=True)
         return
     await send_archive_page(cb, rows, page)
+    await cb.answer()
 
 async def report_loop():
     while True:
@@ -1288,7 +1325,7 @@ async def build_summary():
         total_users = (await (await db.execute("SELECT COUNT(*) FROM users")).fetchone())[0]
         drivers = (await (await db.execute("SELECT COUNT(*) FROM users WHERE role='driver'")).fetchone())[0]
         approved = (await (await db.execute("SELECT COUNT(*) FROM users WHERE role='driver' AND approved=1")).fetchone())[0]
-        pending = (await (await db.execute("SELECT COUNT(*) FROM users WHERE role='driver' AND approved=0")).fetchone())[0]
+        pending = (await (await db.execute("SELECT COUNT(*) FROM users WHERE role='driver' AND approved=0 AND profile_filled=1")).fetchone())[0]
         passengers = (await (await db.execute("SELECT COUNT(*) FROM users WHERE role='passenger'")).fetchone())[0]
         online = (await (await db.execute("SELECT COUNT(*) FROM users WHERE role='driver' AND is_online=1 AND approved=1")).fetchone())[0]
         total_orders = (await (await db.execute("SELECT COUNT(*) FROM orders")).fetchone())[0]
