@@ -647,7 +647,7 @@ location_kb = ReplyKeyboardMarkup(
     resize_keyboard=True)
 
 now_kb = ReplyKeyboardMarkup(
-    keyboard=[[KeyboardButton(text="⏱ Сейчас")]],
+    keyboard=[[KeyboardButton(text="⏱ Сейчас")], [KeyboardButton(text="📅 Ввести дату")]],
     resize_keyboard=True)
 
 confirm_kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -824,10 +824,8 @@ async def start(message: Message):
         await message.answer("🚗 Меню водителя.", reply_markup=driver_kb)
         return
     if u and u["role"] == "driver" and not u["profile_filled"]:
-        # водитель, но анкета не заполнена — продолжим анкету
         await message.answer("📝 Анкета водителя\n\n1/3. Как тебя зовут?")
         return
-    # по умолчанию — пассажир
     await message.answer("🚕 Меню пассажира.", reply_markup=passenger_kb)
 
 @dp.message(Command("role"))
